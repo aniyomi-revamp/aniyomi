@@ -4,6 +4,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonObject
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.core.common.sync.LocalSyncTrigger
+import tachiyomi.core.common.sync.SyncChange
 import tachiyomi.data.MemoColumnAdapter
 import tachiyomi.data.handlers.anime.AnimeDatabaseHandler
 import tachiyomi.domain.items.episode.model.Episode
@@ -12,6 +14,7 @@ import tachiyomi.domain.items.episode.repository.EpisodeRepository
 
 class EpisodeRepositoryImpl(
     private val handler: AnimeDatabaseHandler,
+    private val syncRepo: String,
 ) : EpisodeRepository {
 
     override suspend fun addAllEpisodes(episodes: List<Episode>): List<Episode> {
@@ -49,10 +52,30 @@ class EpisodeRepositoryImpl(
 
     override suspend fun updateEpisode(episodeUpdate: EpisodeUpdate) {
         partialUpdate(episodeUpdate)
+        LocalSyncTrigger.notifyChange(
+            SyncChange(
+                repo = syncRepo,
+                id = episodeUpdate.id,
+                seen = episodeUpdate.seen != null,
+                bookmark = episodeUpdate.bookmark != null,
+                position = episodeUpdate.lastSecondSeen != null,
+            ),
+        )
     }
 
     override suspend fun updateAllEpisodes(episodeUpdates: List<EpisodeUpdate>) {
         partialUpdate(*episodeUpdates.toTypedArray())
+        episodeUpdates.forEach { episodeUpdate ->
+            LocalSyncTrigger.notifyChange(
+                SyncChange(
+                    repo = syncRepo,
+                    id = episodeUpdate.id,
+                    seen = episodeUpdate.seen != null,
+                    bookmark = episodeUpdate.bookmark != null,
+                    position = episodeUpdate.lastSecondSeen != null,
+                ),
+            )
+        }
     }
 
     private suspend fun partialUpdate(vararg episodeUpdates: EpisodeUpdate) {

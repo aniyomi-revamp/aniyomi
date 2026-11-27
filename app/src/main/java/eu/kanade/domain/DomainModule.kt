@@ -47,6 +47,8 @@ import eu.kanade.domain.track.manga.interactor.AddMangaTracks
 import eu.kanade.domain.track.manga.interactor.RefreshMangaTracks
 import eu.kanade.domain.track.manga.interactor.SyncChapterProgressWithTrack
 import eu.kanade.domain.track.manga.interactor.TrackChapter
+import eu.kanade.tachiyomi.data.sync.models.AnimeSyncSource
+import eu.kanade.tachiyomi.data.sync.models.MangaSyncSource
 import eu.kanade.tachiyomi.ui.player.utils.TrackSelect
 import mihon.data.extension.anime.repository.AnimeExtensionStoreRepositoryImpl
 import mihon.data.extension.anime.service.AnimeExtensionStoreService
@@ -310,7 +312,7 @@ class DomainModule : InjektModule {
         addFactory { InsertMangaTrack(get()) }
         addFactory { SyncChapterProgressWithTrack(get(), get(), get()) }
 
-        addSingletonFactory<EpisodeRepository> { EpisodeRepositoryImpl(get()) }
+        addSingletonFactory<EpisodeRepository> { EpisodeRepositoryImpl(get(), AnimeSyncSource.RepoName) }
         addFactory { GetEpisode(get()) }
         addFactory { GetEpisodesByAnimeId(get()) }
         addFactory { GetEpisodeByUrlAndAnimeId(get()) }
@@ -320,7 +322,7 @@ class DomainModule : InjektModule {
         addFactory { SyncEpisodesWithSource(get(), get(), get(), get(), get(), get(), get(), get()) }
         addFactory { FilterEpisodesForDownload(get(), get(), get()) }
 
-        addSingletonFactory<ChapterRepository> { ChapterRepositoryImpl(get()) }
+        addSingletonFactory<ChapterRepository> { ChapterRepositoryImpl(get(), MangaSyncSource.RepoName) }
         addFactory { GetChapter(get()) }
         addFactory { GetChaptersByMangaId(get()) }
         addFactory { GetChapterByUrlAndMangaId(get()) }

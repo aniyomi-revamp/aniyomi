@@ -30,6 +30,38 @@
     <string name="label_recent_manga">History</string>
     <string name="label_sources">Sources</string>
     <string name="label_backup">Backup and restore</string>
+    <string name="label_sync">Sync</string>
+    <string name="pref_sync">Cross-device sync</string>
+    <string name="sync_my_device">My device</string>
+    <string name="sync_port">Port: %d</string>
+    <string name="sync_paired_devices">Paired devices</string>
+    <string name="sync_discovered_devices">Discovered devices on network</string>
+    <string name="sync_no_paired_devices">No paired devices</string>
+    <string name="sync_no_devices_found">No devices found on network</string>
+    <string name="sync_discover_devices">Discover devices</string>
+    <string name="sync_pairing_code">Pairing code</string>
+    <string name="sync_code_copied">Pairing code copied to clipboard</string>
+    <string name="sync_pair_with">Pair with %s</string>
+    <string name="sync_pair_compare">Make sure this code matches the one shown on the other device.</string>
+    <string name="sync_pair_waiting">Waiting for confirmation on the other device...</string>
+    <string name="action_approve">Approve</string>
+    <string name="action_decline">Decline</string>
+    <string name="sync_last_synced">Last synced: %s</string>
+    <string name="sync_never_synced">Never synced</string>
+    <string name="action_pair">Pair</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="sync_error">Sync error</string>
+    <string name="sync_generate_code">Generate code</string>
+    <string name="sync_enter_code">Enter pairing code</string>
+    <string name="sync_success">Sync complete</string>
+    <string name="sync_pairing_success">Device paired successfully</string>
+    <string name="sync_server_password">Password for %s</string>
+    <string name="sync_server_password_label">Password</string>
+    <string name="sync_server_connected">Connected to the server</string>
+    <string name="sync_server_validation">Validation on %s</string>
+    <string name="sync_server_validation_wait">Waiting for the server to approve this device...</string>
+    <string name="sync_wrong_password">Wrong password</string>
+    <string name="sync_pairing_failed">Pairing failed</string>
     <string name="label_data_storage">Data and storage</string>
     <string name="label_stats">Statistics</string>
     <string name="label_migration">Migrate</string>
@@ -594,6 +626,13 @@
     <!-- Sync section -->
     <string name="syncing_library">Syncing library</string>
     <string name="library_sync_complete">Library sync complete</string>
+    <string name="sync_more">More</string>
+    <string name="sync_connect_manual">Manual connection</string>
+    <string name="sync_address">Address</string>
+    <string name="sync_server_token">Access token (optional)</string>
+    <string name="sync_device_added">Device added: %s</string>
+    <string name="sync_invalid_address">Invalid address</string>
+    <string name="sync_server_saved">Server saved</string>
 
       <!-- Advanced section -->
     <string name="label_network">Networking</string>

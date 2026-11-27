@@ -2,6 +2,8 @@ package tachiyomi.data.items.chapter
 
 import kotlinx.coroutines.flow.Flow
 import logcat.LogPriority
+import tachiyomi.core.common.sync.LocalSyncTrigger
+import tachiyomi.core.common.sync.SyncChange
 import tachiyomi.core.common.util.lang.toLong
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.data.handlers.manga.MangaDatabaseHandler
@@ -11,6 +13,7 @@ import tachiyomi.domain.items.chapter.repository.ChapterRepository
 
 class ChapterRepositoryImpl(
     private val handler: MangaDatabaseHandler,
+    private val syncRepo: String,
 ) : ChapterRepository {
 
     override suspend fun addAllChapters(chapters: List<Chapter>): List<Chapter> {
@@ -43,10 +46,30 @@ class ChapterRepositoryImpl(
 
     override suspend fun updateChapter(chapterUpdate: ChapterUpdate) {
         partialUpdate(chapterUpdate)
+        LocalSyncTrigger.notifyChange(
+            SyncChange(
+                repo = syncRepo,
+                id = chapterUpdate.id,
+                seen = chapterUpdate.read != null,
+                bookmark = chapterUpdate.bookmark != null,
+                position = chapterUpdate.lastPageRead != null,
+            ),
+        )
     }
 
     override suspend fun updateAllChapters(chapterUpdates: List<ChapterUpdate>) {
         partialUpdate(*chapterUpdates.toTypedArray())
+        chapterUpdates.forEach { chapterUpdate ->
+            LocalSyncTrigger.notifyChange(
+                SyncChange(
+                    repo = syncRepo,
+                    id = chapterUpdate.id,
+                    seen = chapterUpdate.read != null,
+                    bookmark = chapterUpdate.bookmark != null,
+                    position = chapterUpdate.lastPageRead != null,
+                ),
+            )
+        }
     }
 
     private suspend fun partialUpdate(vararg chapterUpdates: ChapterUpdate) {

@@ -35,6 +35,11 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.anime.AndroidAnimeSourceManager
 import eu.kanade.tachiyomi.source.manga.AndroidMangaSourceManager
 import eu.kanade.tachiyomi.ui.player.ExternalIntents
+import eu.kanade.tachiyomi.data.sync.LocalNetworkSyncProvider
+import eu.kanade.tachiyomi.data.sync.SyncManager
+import eu.kanade.tachiyomi.data.sync.SyncPreferences
+import eu.kanade.tachiyomi.data.sync.models.AnimeSyncSource
+import eu.kanade.tachiyomi.data.sync.models.MangaSyncSource
 import io.requery.android.database.sqlite.RequerySQLiteOpenHelperFactory
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.protobuf.ProtoBuf
@@ -237,6 +242,34 @@ class AppModule(val app: Application) : InjektModule {
 
         addSingletonFactory { TorrentServerApi(get(), get()) }
         addSingletonFactory { TorrentServerUtils(get(), get()) }
+
+        addSingletonFactory {
+            LocalNetworkSyncProvider(
+                context = app,
+                syncPreferences = get(),
+                sources = listOf(
+                    AnimeSyncSource(
+                        animeRepository = get(),
+                        episodeRepository = get(),
+                        categoryRepository = get(),
+                        timesStore = get<SyncPreferences>(),
+                    ),
+                    MangaSyncSource(
+                        mangaRepository = get(),
+                        chapterRepository = get(),
+                        categoryRepository = get(),
+                        timesStore = get<SyncPreferences>(),
+                    ),
+                ),
+            )
+        }
+        addSingletonFactory {
+            SyncManager(
+                app,
+                get(),
+                listOf(get<LocalNetworkSyncProvider>()),
+            )
+        }
 
         // Asynchronously init expensive components for a faster cold start
         ContextCompat.getMainExecutor(app).execute {
