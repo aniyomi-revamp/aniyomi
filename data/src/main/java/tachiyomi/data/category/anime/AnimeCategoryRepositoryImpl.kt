@@ -1,6 +1,8 @@
 package tachiyomi.data.category.anime
 
 import kotlinx.coroutines.flow.Flow
+import tachiyomi.core.common.sync.LocalSyncTrigger
+import tachiyomi.core.common.sync.SyncChange
 import tachiyomi.data.handlers.anime.AnimeDatabaseHandler
 import tachiyomi.domain.category.anime.repository.AnimeCategoryRepository
 import tachiyomi.domain.category.model.Category
@@ -9,6 +11,7 @@ import tachiyomi.mi.data.AnimeDatabase
 
 class AnimeCategoryRepositoryImpl(
     private val handler: AnimeDatabaseHandler,
+    private val syncRepo: String,
 ) : AnimeCategoryRepository {
 
     override suspend fun getAnimeCategory(id: Long): Category? {
@@ -63,19 +66,32 @@ class AnimeCategoryRepositoryImpl(
                 flags = category.flags,
             )
         }
+        notifyCategories()
     }
 
     override suspend fun updatePartialAnimeCategory(update: CategoryUpdate) {
+        val renamed = renamedAway(listOf(update))
         handler.await {
             updatePartialBlocking(update)
         }
+        notifyCategories(deleted = renamed)
     }
 
     override suspend fun updatePartialAnimeCategories(updates: List<CategoryUpdate>) {
+        val renamed = renamedAway(updates)
         handler.await(inTransaction = true) {
             for (update in updates) {
                 updatePartialBlocking(update)
             }
+        }
+        if (updates.isNotEmpty()) notifyCategories(deleted = renamed)
+    }
+
+    private suspend fun renamedAway(updates: List<CategoryUpdate>): List<String> {
+        return updates.mapNotNull { update ->
+            val name = update.name ?: return@mapNotNull null
+            val previous = runCatching { getAnimeCategory(update.id) }.getOrNull()?.name
+            previous?.takeIf { it != name }
         }
     }
 
@@ -93,14 +109,21 @@ class AnimeCategoryRepositoryImpl(
         handler.await {
             categoriesQueries.updateAllFlags(flags)
         }
+        notifyCategories()
     }
 
     override suspend fun deleteAnimeCategory(categoryId: Long) {
+        val name = runCatching { getAnimeCategory(categoryId) }.getOrNull()?.name
         handler.await {
             categoriesQueries.delete(
                 categoryId = categoryId,
             )
         }
+        notifyCategories(deleted = listOfNotNull(name))
+    }
+
+    private fun notifyCategories(deleted: List<String> = emptyList()) {
+        LocalSyncTrigger.notifyChange(SyncChange.Categories(syncRepo, deleted.toSet()))
     }
 
     private fun mapCategory(

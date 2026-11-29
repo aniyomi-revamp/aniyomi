@@ -210,7 +210,7 @@ import uy.kohesive.injekt.api.get
 class DomainModule : InjektModule {
 
     override fun InjektRegistrar.registerInjectables() {
-        addSingletonFactory<AnimeCategoryRepository> { AnimeCategoryRepositoryImpl(get()) }
+        addSingletonFactory<AnimeCategoryRepository> { AnimeCategoryRepositoryImpl(get(), AnimeSyncSource.RepoName) }
         addFactory { GetAnimeCategories(get()) }
         addFactory { GetVisibleAnimeCategories(get()) }
         addFactory { ResetAnimeCategoryFlags(get(), get()) }
@@ -223,7 +223,7 @@ class DomainModule : InjektModule {
         addFactory { HideAnimeCategory(get()) }
         addFactory { DeleteAnimeCategory(get(), get(), get()) }
 
-        addSingletonFactory<MangaCategoryRepository> { MangaCategoryRepositoryImpl(get()) }
+        addSingletonFactory<MangaCategoryRepository> { MangaCategoryRepositoryImpl(get(), MangaSyncSource.RepoName) }
         addFactory { GetMangaCategories(get()) }
         addFactory { GetVisibleMangaCategories(get()) }
         addFactory { ResetMangaCategoryFlags(get(), get()) }
@@ -236,7 +236,7 @@ class DomainModule : InjektModule {
         addFactory { HideMangaCategory(get()) }
         addFactory { DeleteMangaCategory(get(), get(), get()) }
 
-        addSingletonFactory<AnimeRepository> { AnimeRepositoryImpl(get()) }
+        addSingletonFactory<AnimeRepository> { AnimeRepositoryImpl(get(), AnimeSyncSource.RepoName) }
         addFactory { GetDuplicateLibraryAnime(get()) }
         addFactory { GetAnimeFavorites(get()) }
         addFactory { GetLibraryAnime(get()) }
@@ -263,7 +263,7 @@ class DomainModule : InjektModule {
         addFactory { GetRelatedAnime(get()) }
         addFactory { SyncRelatedAnimeWithSource(get(), get(), get()) }
 
-        addSingletonFactory<MangaRepository> { MangaRepositoryImpl(get()) }
+        addSingletonFactory<MangaRepository> { MangaRepositoryImpl(get(), MangaSyncSource.RepoName) }
         addFactory { GetDuplicateLibraryManga(get()) }
         addFactory { GetMangaFavorites(get()) }
         addFactory { GetLibraryManga(get()) }

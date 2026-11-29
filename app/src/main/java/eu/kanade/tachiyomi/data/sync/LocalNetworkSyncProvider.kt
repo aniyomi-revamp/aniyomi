@@ -3,11 +3,15 @@ package eu.kanade.tachiyomi.data.sync
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,8 +19,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -28,14 +35,19 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import eu.kanade.tachiyomi.data.sync.models.EntryManifest
+import eu.kanade.tachiyomi.data.sync.models.RepoManifest
+import eu.kanade.tachiyomi.data.sync.models.SyncDeletePayload
 import eu.kanade.tachiyomi.data.sync.models.SyncFields
 import eu.kanade.tachiyomi.data.sync.models.SyncItem
+import eu.kanade.tachiyomi.data.sync.models.SyncItemCategory
+import eu.kanade.tachiyomi.data.sync.models.SyncItemCategoryDelete
+import eu.kanade.tachiyomi.data.sync.models.SyncItemDelete
+import eu.kanade.tachiyomi.data.sync.models.SyncItemUpdate
 import eu.kanade.tachiyomi.data.sync.models.SyncManifest
 import eu.kanade.tachiyomi.data.sync.models.SyncRequest
 import eu.kanade.tachiyomi.data.sync.models.SyncRoot
 import eu.kanade.tachiyomi.data.sync.models.SyncSource
-import eu.kanade.tachiyomi.data.sync.models.category
-import eu.kanade.tachiyomi.data.sync.models.state
 import tachiyomi.core.common.sync.LocalSyncTrigger
 import tachiyomi.core.common.sync.SyncChange
 import tachiyomi.core.common.util.system.logcat
@@ -44,7 +56,9 @@ import java.io.BufferedWriter
 import java.io.IOException
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.NetworkInterface
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -104,13 +118,25 @@ class LocalNetworkSyncProvider(
     @Volatile
     private var applyingRemote = false
 
-    private val pending = mutableMapOf<String, MutableSet<Long>>()
+    private val pendingItems = mutableMapOf<String, MutableSet<Long>>()
+    private val pendingEntries = mutableMapOf<String, MutableSet<Long>>()
+    private val pendingCategories = mutableSetOf<String>()
+    private val pendingCategoryDeletes = mutableMapOf<String, MutableSet<String>>()
     private val pendingLock = Any()
     private var deltaJob: Job? = null
     private var softSyncJob: Job? = null
+    private var flushing = false
+    private var rootCache: SyncRoot? = null
+    private var rootCacheTime = 0L
+    private val syncMutex = Mutex()
+    private val applyMutex = Mutex()
+    private val pulledEntryHashes = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var lastSyncRequestAt = 0L
+
     private val serverSockets = ConcurrentHashMap<String, WebSocket>()
     private val socketJobs = ConcurrentHashMap<String, Job>()
-    private val appliedHashes = ConcurrentHashMap<String, Long>()
 
     suspend fun start() {
         if (isStarted) return
@@ -121,18 +147,24 @@ class LocalNetworkSyncProvider(
         startDiscovery()
         scope.launch {
             LocalSyncTrigger.changes.collect { change ->
-                if (applyingRemote || !isStarted) return@collect
+                if (!isStarted) return@collect
                 val source = sourceFor(change.repo) ?: return@collect
-                syncPreferences.markFields(
-                    key = source.timesKey(change.id),
-                    fields = mapOf(
-                        SyncFields.SEEN to change.seen,
-                        SyncFields.BOOKMARK to change.bookmark,
-                        SyncFields.POSITION to change.position,
-                    ),
-                )
-                logcat(LogPriority.INFO) { "Local change detected for ${change.repo} ${change.id}" }
-                queuePush(change)
+                when (change) {
+                    is SyncChange.Items -> {
+                        change.ids.forEach { id ->
+                            syncPreferences.markFields(source.itemFieldTimesKey(id), change.fields)
+                        }
+                        queuePush(change.repo, change.ids, entryLevel = false)
+                    }
+                    is SyncChange.Entry -> {
+                        syncPreferences.markFields(source.entryFieldTimesKey(change.id), change.fields)
+                        queuePush(change.repo, setOf(change.id), entryLevel = true)
+                    }
+                    is SyncChange.Categories -> queuePushCategories(change.repo, change.deleted)
+                }
+                logcat(LogPriority.INFO) {
+                    "Local change detected for ${change.repo} (${change::class.simpleName})"
+                }
             }
         }
 
@@ -152,7 +184,7 @@ class LocalNetworkSyncProvider(
     private fun openServerSockets() {
         if (!isStarted) return
         syncPreferences.getPairedDevices()
-            .filter { it.deviceType == DeviceType.SERVER && it.address != null }
+            .filter { it.deviceType == DeviceType.SERVER }
             .forEach { device ->
                 socketJobs.computeIfAbsent(device.deviceId) {
                     scope.launch { maintainSocket(device) }
@@ -236,15 +268,15 @@ class LocalNetworkSyncProvider(
                 if (data.isEmpty()) return
                 logcat(LogPriority.INFO) { "${device.deviceName} pushed ${data.size} item(s)" }
                 scope.launch {
-                    applyRemotePayload(SyncRequest(root = message.root ?: 0L, data = data))
+                    applyRemotePayload(SyncRequest(root = message.root ?: 0L, data = data, ended = true))
                     syncPreferences.updateLastSynced(device.publicKey)
                 }
             }
             "manifest" -> {
                 val remote = message.manifest ?: return
                 scope.launch {
-                    val local = SyncRoot.load(sources)
-                    if (local.manifest.root != remote.root) requestSync()
+                    val local = SyncRoot.load(sources, syncPreferences)
+                    if (local.root != remote.hash) requestSync()
                 }
             }
         }
@@ -255,6 +287,9 @@ class LocalNetworkSyncProvider(
     fun requestSync() {
         if (!isStarted) return
         if (softSyncJob?.isActive == true) return
+        val now = System.currentTimeMillis()
+        if (now - lastSyncRequestAt < SYNC_REQUEST_MIN_INTERVAL_MS) return
+        lastSyncRequestAt = now
         softSyncJob = scope.launch {
             delay(SOFT_SYNC_SETTLE_MS)
             if (applyingRemote) return@launch
@@ -262,35 +297,118 @@ class LocalNetworkSyncProvider(
         }
     }
 
-    private fun queuePush(change: SyncChange) {
+    private fun queuePush(repo: String, ids: Set<Long>, entryLevel: Boolean) {
+        if (ids.isEmpty()) return
         synchronized(pendingLock) {
-            pending.getOrPut(change.repo) { mutableSetOf() }.add(change.id)
+            val target = if (entryLevel) pendingEntries else pendingItems
+            target.getOrPut(repo) { mutableSetOf() }.addAll(ids)
         }
-        deltaJob?.cancel()
-        deltaJob = scope.launch {
-            delay(DELTA_COALESCE_MS)
-            val batch: Map<String, Set<Long>>
-            synchronized(pendingLock) {
-                batch = pending.mapValues { it.value.toSet() }
-                pending.clear()
+        schedulePush()
+    }
+
+    private fun queuePushCategories(repo: String, deleted: Set<String>) {
+        synchronized(pendingLock) {
+            pendingCategories += repo
+            if (deleted.isNotEmpty()) {
+                pendingCategoryDeletes.getOrPut(repo) { mutableSetOf() }.addAll(deleted)
             }
-            if (batch.isEmpty()) return@launch
-            val data = mutableListOf<SyncItem>()
-            batch.forEach { (repo, ids) ->
-                val source = sourceFor(repo) ?: return@forEach
-                val entryIds = ids.mapNotNull { source.entryIdOf(it) }.toSet()
-                if (entryIds.isNotEmpty()) {
-                    data += SyncRoot.payloadFor(source.repo, source, entryIds).data
+        }
+        schedulePush()
+    }
+
+    private fun schedulePush() {
+        invalidateRoot()
+        synchronized(pendingLock) {
+            if (flushing) return
+            flushing = true
+        }
+        deltaJob = scope.launch { flushPending() }
+    }
+
+    private suspend fun flushPending() {
+        try {
+            while (true) {
+                yield()
+                val batch = synchronized(pendingLock) {
+                    if (pendingItems.isEmpty() && pendingEntries.isEmpty() && pendingCategories.isEmpty()) {
+                        flushing = false
+                        return
+                    }
+                    PendingBatch(
+                        items = pendingItems.mapValues { it.value.toSet() },
+                        entries = pendingEntries.mapValues { it.value.toSet() },
+                        categories = pendingCategories.toSet(),
+                        categoryDeletes = pendingCategoryDeletes.mapValues { it.value.toSet() },
+                    ).also { takePending() }
                 }
+                val fresh = deltaPayloadFor(batch)
+                if (fresh.isEmpty()) continue
+                runCatching { pushDelta(SyncRequest(data = fresh, ended = true)) }
             }
-            val fresh = data.filterNot { item ->
-                val state = item.state ?: return@filterNot false
-                appliedHashes[state.url] == state.hash
-            }
-            if (fresh.isEmpty()) return@launch
-            runCatching { pushDelta(SyncRequest(data = fresh)) }
+        } finally {
+            synchronized(pendingLock) { flushing = false }
+            schedulePushIfPending()
         }
     }
+
+    private fun schedulePushIfPending() {
+        val pending = synchronized(pendingLock) {
+            pendingItems.isNotEmpty() || pendingEntries.isNotEmpty() || pendingCategories.isNotEmpty()
+        }
+        if (pending) schedulePush()
+    }
+
+    private fun takePending() {
+        pendingItems.clear()
+        pendingEntries.clear()
+        pendingCategories.clear()
+        pendingCategoryDeletes.clear()
+    }
+
+    private suspend fun deltaPayloadFor(batch: PendingBatch): List<SyncItem> {
+        val data = mutableListOf<SyncItem>()
+        batch.items.forEach { (repo, ids) ->
+            val source = sourceFor(repo) ?: return@forEach
+            data += source.readItems(ids)
+        }
+        batch.entries.forEach { (repo, ids) ->
+            val source = sourceFor(repo) ?: return@forEach
+            ids.forEach ids@{ id ->
+                val entry = source.readEntries(setOf(id)).firstOrNull() ?: return@ids
+                if (entry.flag(SyncFields.FAVORITE)) {
+                    syncPreferences.removeDelete(repo, entry.ref.entry.key.toString())
+                    data += entry
+                    return@ids
+                }
+                val delete = SyncItemDelete.of(
+                    repo,
+                    SyncSource.ITEM_KIND,
+                    System.currentTimeMillis(),
+                    SyncDeletePayload(entry.ref.entry),
+                )
+                syncPreferences.addDelete(repo, delete)
+                data += delete
+            }
+        }
+        batch.categories.forEach { repo ->
+            val source = sourceFor(repo) ?: return@forEach
+            val now = System.currentTimeMillis()
+            data += source.readCategories().map { SyncItemCategory.of(repo, now, it) }
+            batch.categoryDeletes[repo].orEmpty().forEach { name ->
+                val delete = SyncItemCategoryDelete.of(repo, now, name)
+                syncPreferences.addCategoryDelete(repo, delete)
+                data += delete
+            }
+        }
+        return data
+    }
+
+    private data class PendingBatch(
+        val items: Map<String, Set<Long>>,
+        val entries: Map<String, Set<Long>>,
+        val categories: Set<String>,
+        val categoryDeletes: Map<String, Set<String>>,
+    )
 
     @Synchronized
     fun stop() {
@@ -299,6 +417,8 @@ class LocalNetworkSyncProvider(
         stopDiscovery()
         unregisterService()
         closeServerSockets()
+        deltaJob?.cancel()
+        deltaJob = null
         serverJob?.cancel()
         serverJob = null
         try {
@@ -347,6 +467,7 @@ class LocalNetworkSyncProvider(
                         publicKey = syncPreferences.publicKey(),
                         deviceName = syncPreferences.deviceName(),
                         deviceType = localDeviceType(),
+                        port = syncPreferences.localPort(),
                         code = code,
                         challenge = challenge,
                         signature = SyncCrypto.sign(
@@ -356,7 +477,7 @@ class LocalNetworkSyncProvider(
                     ),
                 )
 
-                val client = httpClient()
+                val client = httpClient
                 val request = Request.Builder()
                     .url(endpoint(device, "/api/v1/pair/request"))
                     .post(payload.toRequestBody(JSON_MEDIA_TYPE))
@@ -402,10 +523,12 @@ class LocalNetworkSyncProvider(
                                     deviceName = device.deviceName,
                                     deviceType = device.deviceType,
                                     lastSynced = System.currentTimeMillis(),
+                                    address = device.address(),
                                 ),
                             )
                             bumpPairedDevices()
                             requestSync()
+                            openServerSockets()
                             return@withContext true
                         }
                         "denied", "cancelled", "expired" -> return@withContext false
@@ -414,7 +537,7 @@ class LocalNetworkSyncProvider(
                 }
                 false
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (e is CancellationException) throw e
                 logcat(LogPriority.ERROR, e) { "Pairing with ${device.deviceName} failed" }
                 false
             } finally {
@@ -434,7 +557,7 @@ class LocalNetworkSyncProvider(
                     .url(endpoint(pairing.ipAddress, pairing.port, "/api/v1/pair/cancel"))
                     .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                     .build()
-                httpClient().newCall(request).execute().close()
+                httpClient.newCall(request).execute().close()
             } catch (e: Exception) {
                 logcat(LogPriority.DEBUG) { "Could not cancel pairing: ${e.message}" }
             }
@@ -456,6 +579,7 @@ class LocalNetworkSyncProvider(
                     deviceName = pairing.deviceName,
                     deviceType = pairing.deviceType,
                     lastSynced = 0,
+                    address = pairing.address(),
                 ),
             )
             bumpPairedDevices()
@@ -504,7 +628,7 @@ class LocalNetworkSyncProvider(
                     .header("X-Signature", signature)
                     .post(ByteArray(0).toRequestBody(JSON_MEDIA_TYPE))
                     .build()
-                httpClient().newCall(request).execute().close()
+                httpClient.newCall(request).execute().close()
             } catch (e: Exception) {
                 logcat(LogPriority.DEBUG) { "Could not notify peer about unpair: ${e.message}" }
             }
@@ -547,7 +671,7 @@ class LocalNetworkSyncProvider(
                     .post(body.toRequestBody(JSON_MEDIA_TYPE))
                     .build()
 
-                httpClient().newCall(request).execute().use { response ->
+                httpClient.newCall(request).execute().use { response ->
                     val text = runCatching { response.body.string() }.getOrDefault("")
                     if (response.code == 404) {
                         logcat(LogPriority.INFO) { "${device.deviceName} has no generic pairing, listing it instead" }
@@ -589,6 +713,7 @@ class LocalNetworkSyncProvider(
                                     address = device.address(),
                                     session = session,
                                     deviceName = device.deviceName,
+                                    deviceType = device.deviceType,
                                 )
                             }
                         }
@@ -612,7 +737,7 @@ class LocalNetworkSyncProvider(
                 deviceName = waiting.deviceName,
                 ipAddress = host,
                 port = port,
-                deviceType = DeviceType.SERVER,
+                deviceType = DeviceType.normalize(waiting.deviceType),
             )
             val deadline = System.currentTimeMillis() + VALIDATION_TIMEOUT_MS
             while (System.currentTimeMillis() < deadline) {
@@ -622,7 +747,7 @@ class LocalNetworkSyncProvider(
                         .url(endpoint(host, port, "/api/v1/pair/status?session=${waiting.session}"))
                         .get()
                         .build()
-                    httpClient().newCall(request).execute().use { response ->
+                    httpClient.newCall(request).execute().use { response ->
                         if (!response.isSuccessful) null else json.decodeFromString<PairServer>(response.body.string())
                     }
                 } catch (e: Exception) {
@@ -633,10 +758,12 @@ class LocalNetworkSyncProvider(
                 when (answer.status) {
                     PAIR_APPROVED -> {
                         val key = answer.publicKey ?: return@withContext ConnectResult.Failure("no public key")
-                        val approved = device.copy(publicKey = key)
+                        val approved = fetchDeviceInfo(host, port)
+                            ?.copy(port = port)
+                            ?: device.copy(publicKey = key)
                         cacheDiscovered(approved)
-                        rememberPaired(approved)
-                        return@withContext ConnectResult.Connected(approved)
+                        rememberPaired(approved.copy(publicKey = key))
+                        return@withContext ConnectResult.Connected(approved.copy(publicKey = key))
                     }
                     PAIR_DENIED, PAIR_EXPIRED -> return@withContext ConnectResult.Failure(answer.status)
                 }
@@ -644,7 +771,7 @@ class LocalNetworkSyncProvider(
             ConnectResult.Failure("validation timeout")
         }
 
-    private fun rememberPaired(device: DiscoveredDevice) {        
+    private fun rememberPaired(device: DiscoveredDevice) {
         syncPreferences.addPairedDevice(
             PairedDevice(
                 publicKey = device.publicKey,
@@ -666,7 +793,7 @@ class LocalNetworkSyncProvider(
                 .url(endpoint(target, "/api/v1/info"))
                 .get()
                 .build()
-            httpClient().newCall(request).execute().use { response ->
+            httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     logcat(LogPriority.WARN) { "${target.label()} answered HTTP ${response.code} on /api/v1/info" }
                     return@withContext null
@@ -706,6 +833,13 @@ class LocalNetworkSyncProvider(
         cacheDiscovered(device)
         logcat(LogPriority.INFO) { "Resolved ${device.deviceName} at $host:${device.port}" }
         if (syncPreferences.getPairedDevices().any { it.deviceId == device.deviceId }) {
+            syncPreferences.refreshPairedDevice(
+                publicKey = device.publicKey,
+                deviceName = device.deviceName,
+                deviceType = device.deviceType,
+                address = device.address(),
+            )
+            bumpPairedDevices()
             requestSync()
         }
         return device
@@ -717,6 +851,7 @@ class LocalNetworkSyncProvider(
         header("X-Signature", signature)
         header("X-Device-Name", syncPreferences.deviceName())
         header("X-Device-Type", localDeviceType())
+        header("X-Device-Port", actualPort().toString())
     }
 
     private fun cacheDiscovered(device: DiscoveredDevice) {
@@ -804,15 +939,15 @@ class LocalNetworkSyncProvider(
 
     private suspend fun applyRemotePayload(payload: SyncRequest) {
         if (payload.isEmpty) return
-        applyingRemote = true
-        LocalSyncTrigger.muted = true
-        try {
-            applyItems(payload)
-        } finally {
-            applyingRemote = false
-            scope.launch {
-                delay(REMOTE_ECHO_GUARD_MS)
+        applyMutex.withLock {
+            applyingRemote = true
+            LocalSyncTrigger.muted = true
+            try {
+                applyItems(payload)
+            } finally {
+                applyingRemote = false
                 LocalSyncTrigger.muted = false
+                invalidateRoot()
             }
         }
     }
@@ -820,26 +955,47 @@ class LocalNetworkSyncProvider(
     private suspend fun applyItems(payload: SyncRequest) {
         payload.data.groupBy { it.repo }.forEach { (repo, items) ->
             val source = sources.firstOrNull { it.repo == repo } ?: return@forEach
-            val states = items.mapNotNull { it.state }
-            if (states.isNotEmpty()) {
-                source.apply(states)
-                val entryIds = states.mapNotNull { source.entryIdOfRef(it.entry) }.toSet()
-                if (entryIds.isNotEmpty()) {
-                    val local = SyncRoot.payloadFor(repo, source, entryIds).data
-                    if (appliedHashes.size > MAX_APPLIED_HASHES) appliedHashes.clear()
-                    local.forEach { item -> item.state?.let { appliedHashes[it.url] = it.hash } }
-                }
+            val updates = items.filterIsInstance<SyncItemUpdate>()
+            updates.forEach { update -> resurrect(repo, update) }
+            val deletedKeys = syncPreferences.deletes(repo).keys
+            val kept = updates.filterNot { it.ref.entryKey.toString() in deletedKeys }
+            if (kept.isNotEmpty()) {
+                source.applyItems(kept)
             }
-            val categories = items.mapNotNull { it.category }
+            val categories = items.filterIsInstance<SyncItemCategory>().map { it.payload }
             if (categories.isNotEmpty()) {
                 source.applyCategories(categories)
+            }
+            val categoryDeletes = items.filterIsInstance<SyncItemCategoryDelete>()
+            if (categoryDeletes.isNotEmpty()) {
+                source.applyCategoryDeletes(categoryDeletes)
+                categoryDeletes.forEach { syncPreferences.addCategoryDelete(repo, it) }
+            }
+            val deletes = items.filterIsInstance<SyncItemDelete>()
+            if (deletes.isNotEmpty()) {
+                source.applyDeletes(deletes)
+                deletes.forEach { syncPreferences.addDelete(repo, it) }
             }
         }
     }
 
-    private fun httpClient(): OkHttpClient = OkHttpClient.Builder()
+    private fun resurrect(repo: String, update: SyncItemUpdate) {
+        if (update.kind != SyncSource.ENTRY_KIND || !update.flag(SyncFields.FAVORITE)) return
+        val key = update.ref.entryKey.toString()
+        val tombstone = syncPreferences.deletes(repo)[key] ?: return
+        if (update.time <= tombstone.time) return
+        syncPreferences.removeDelete(repo, key)
+        logcat(LogPriority.INFO) { "$repo/$key is back in the library" }
+    }
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    private val pushClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
         .build()
 
     private fun pairingPollClient(): OkHttpClient = OkHttpClient.Builder()
@@ -859,12 +1015,14 @@ class LocalNetworkSyncProvider(
             if (devices.isEmpty()) {
                 return@withContext SyncResult.Error("No paired devices")
             }
-            var lastResult: SyncResult = SyncResult.Success
-            for (device in devices) {
-                val result = syncWith(device)
-                if (result is SyncResult.Error) lastResult = result
+            syncMutex.withLock {
+                var lastResult: SyncResult = SyncResult.Success
+                for (device in devices) {
+                    val result = syncWith(device)
+                    if (result is SyncResult.Error) lastResult = result
+                }
+                lastResult
             }
-            lastResult
         }
     }
 
@@ -873,120 +1031,495 @@ class LocalNetworkSyncProvider(
             val address = resolve(device)
                 ?: return@withContext SyncResult.Error("Device ${device.deviceName} not found on network")
 
-            val local = SyncRoot.load(sources)
-            val remote = fetchManifest(device, address)
+            val local = rootSnapshot()
+            val remoteRoot = fetchRoot(device, address, local)
                 ?: return@withContext SyncResult.Error("Could not read the manifest of ${device.deviceName}")
 
-            if (local.manifest.root == remote.root) {
+            if (local.root == remoteRoot) {
                 syncPreferences.updateLastSynced(device.publicKey)
                 return@withContext SyncResult.Success
             }
-
-            val payload = local.deltaFor(remote)
-            logcat(LogPriority.INFO) {
-                "${payload.data.size} changed entries to exchange with ${device.deviceName}"
+            logcat(LogPriority.DEBUG) {
+                "${device.deviceName}: root local=${local.root} remote=$remoteRoot"
             }
-            exchangeProgress(device, address, payload)
+
+            var applied = 0
+            var pushed = 0
+            sources.forEach { source ->
+                val remoteRepo = fetchRepoManifest(device, address, source.repo, local) ?: return@forEach
+                val before = rootSnapshot()
+                applied += pullRepo(
+                    device,
+                    address,
+                    source.repo,
+                    before,
+                    before.repoManifest(source.repo),
+                    remoteRepo,
+                )
+                val after = rootSnapshot()
+                pushed += pushMissing(
+                    device,
+                    address,
+                    source.repo,
+                    after,
+                    after.repoManifest(source.repo),
+                    remoteRepo,
+                )
+            }
+            if (applied > 0 || pushed > 0) {
+                logcat(LogPriority.INFO) {
+                    "$applied item(s) pulled, $pushed item(s) pushed to ${device.deviceName}"
+                }
+            }
+            syncPreferences.updateLastSynced(device.publicKey)
+            SyncResult.Success
         }
     }
 
-    private suspend fun pushDelta(payload: SyncRequest) {
-        for (device in syncPreferences.getPairedDevices()) {
-            val address = resolve(device)
-            if (address == null) {
-                logcat(LogPriority.INFO) { "No address known for ${device.deviceName}, skipping delta push" }
-                continue
-            }
-            logcat(LogPriority.INFO) {
-                "Pushing ${payload.data.size} entry change(s) to ${device.deviceName}"
-            }
-            exchangeProgress(device, address, payload)
-        }
-    }
-
-    private suspend fun exchangeProgress(
+    private suspend fun pushMissing(
         device: PairedDevice,
         address: DiscoveredDevice,
-        payload: SyncRequest,
-    ): SyncResult {
-        return try {
-            val client = OkHttpClient.Builder()
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .build()
+        repo: String,
+        local: SyncRoot,
+        localRepo: RepoManifest?,
+        remoteRepo: RepoManifest,
+    ): Int {
+        if (localRepo == null) return 0
+        val keys = buildSet {
+            addAll(localRepo.entries.active.keys)
+            addAll(localRepo.entries.deleted.keys)
+        }.filter { key ->
+            val remoteHash = remoteRepo.entryHash(key)
+            if (remoteHash == null) {
+                remoteRepo.entries.deleted[key] == null
+            } else {
+                remoteHash != localRepo.entryHash(key)
+            }
+        }
+        var pushed = 0
+        for (key in keys) {
+            var cursor = 0L
+            var guard = 0
+            while (guard++ < MAX_PULL_PAGES) {
+                val page = local.dataFor(repo, key, cursor, SyncRoot.MAX_PAGE_ITEMS)
+                if (page.data.isEmpty()) break
+                val sent = pushWithRetry(
+                    device,
+                    address,
+                    SyncRequest(root = local.root, data = page.data, cursor = page.cursor, ended = page.ended),
+                )
+                if (!sent) return pushed
+                pushed += page.data.size
+                cursor = page.cursor
+                if (page.ended) break
+            }
+        }
+        val missingCategories = localRepo.categories.active.keys.filter { remoteRepo.categories.active[it] == null }
+        val missingCategoryDeletes = localRepo.categories.deleted.keys
+            .filter { remoteRepo.categories.deleted[it] == null }
+        if (missingCategories.isNotEmpty() || missingCategoryDeletes.isNotEmpty()) {
+            logcat(LogPriority.DEBUG) {
+                "${device.deviceName}: $repo pushes ${missingCategories.size} category(ies), " +
+                    "${missingCategoryDeletes.size} category delete(s)"
+            }
+            var cursor = 0L
+            var guard = 0
+            while (guard++ < MAX_PULL_PAGES) {
+                val page = local.categoryData(repo, cursor, SyncRoot.MAX_PAGE_ITEMS)
+                if (page.data.isEmpty()) break
+                val sent = pushWithRetry(
+                    device,
+                    address,
+                    SyncRequest(root = local.root, data = page.data, cursor = page.cursor, ended = page.ended),
+                )
+                if (!sent) break
+                pushed += page.data.size
+                cursor = page.cursor
+                if (page.ended) break
+            }
+        }
+        if (pushed > 0) {
+            logcat(LogPriority.INFO) { "${device.deviceName}: $pushed item(s) uploaded for $repo" }
+        }
+        return pushed
+    }
 
-            val body = Json.encodeToString(payload)
+    private suspend fun pullRepo(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        repo: String,
+        local: SyncRoot,
+        localRepo: RepoManifest?,
+        remoteRepo: RepoManifest,
+    ): Int {
+        var applied = 0
+        val keys = buildSet {
+            addAll(remoteRepo.entries.active.keys)
+            addAll(remoteRepo.entries.deleted.keys)
+        }
+        keys.forEach { key ->
+            val remoteHash = remoteRepo.entryHash(key)
+            val remoteDelete = remoteRepo.entries.deleted[key]
+            val sameDelete = localRepo?.entries?.deleted?.get(key) == remoteDelete
+            val memoKey = "${device.deviceId}:$repo:$key"
+            if (remoteHash != null && sameDelete && pulledEntryHashes[memoKey] == remoteHash) {
+                return@forEach
+            }
+            if (remoteHash != null && sameDelete && localRepo?.entryHash(key) == remoteHash) {
+                rememberEntry(memoKey, remoteHash)
+                return@forEach
+            }
+            if (remoteHash == null && remoteDelete != null) {
+                if (sameDelete) return@forEach
+                applied += pullDeletedEntry(device, address, repo, key)
+                return@forEach
+            }
+            val pulled = syncEntry(device, address, repo, key, local, remoteHash, sameDelete)
+            if (pulled < 0) return@forEach
+            applied += pulled
+            if (remoteHash != null) rememberEntry(memoKey, remoteHash)
+        }
+        if (localRepo?.categories != remoteRepo.categories) {
+            applied += pullCategories(device, address, repo)
+        }
+        logcat(LogPriority.DEBUG) {
+            "${device.deviceName} $repo: ${keys.size} entry(ies), $applied applied"
+        }
+        return applied
+    }
+
+    private fun rememberEntry(memoKey: String, remoteHash: Long) {
+        if (pulledEntryHashes.size > MAX_APPLIED_HASHES) pulledEntryHashes.clear()
+        pulledEntryHashes[memoKey] = remoteHash
+    }
+
+    private suspend fun pullDeletedEntry(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        repo: String,
+        key: String,
+    ): Int {
+        var applied = 0
+        var cursor = 0L
+        var guard = 0
+        while (guard++ < MAX_PULL_PAGES) {
+            val page = fetchData(device, address, repo, "entry=${encode(key)}", cursor) ?: return applied
+            if (page.data.isEmpty()) break
+            applyRemotePayload(page)
+            applied += page.data.size
+            cursor = page.cursor
+            if (page.ended) break
+        }
+        if (applied > 0) {
+            logcat(LogPriority.INFO) { "${device.deviceName}: $repo/$key removed from the library" }
+        }
+        return applied
+    }
+
+    private suspend fun syncEntry(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        repo: String,
+        key: String,
+        local: SyncRoot,
+        remoteHash: Long?,
+        sameDelete: Boolean,
+    ): Int {
+        val remoteEntry = fetchEntryManifest(device, address, repo, key, local) ?: return -1
+        val localItems = local.entryManifest(repo, key)?.items.orEmpty()
+        val sharedDiffers = remoteEntry.items.any { (urlHash, hash) ->
+            localItems[urlHash]?.let { it != hash } ?: false
+        }
+        val remoteOnly = remoteEntry.items.keys.count { it !in localItems }
+        if (!sharedDiffers && remoteOnly == 0 && sameDelete) {
+            logcat(LogPriority.DEBUG) {
+                "${device.deviceName}: $repo/$key up to date " +
+                    "(${remoteEntry.items.size} remote item(s), ${localItems.size} local item(s))"
+            }
+            return 0
+        }
+        var applied = 0
+        var cursor = 0L
+        var guard = 0
+        while (guard++ < MAX_PULL_PAGES) {
+            val page = fetchData(device, address, repo, "entry=${encode(key)}", cursor) ?: return -1
+            if (page.data.isEmpty()) return applied
+            applyRemotePayload(page)
+            applied += page.data.size
+            cursor = page.cursor
+            if (page.ended) break
+        }
+        logcat(LogPriority.DEBUG) {
+            "${device.deviceName}: $applied item(s) pulled for $repo/$key (remote hash $remoteHash)"
+        }
+        return applied
+    }
+
+    private suspend fun pullCategories(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        repo: String,
+    ): Int {
+        var applied = 0
+        var cursor = 0L
+        var guard = 0
+        while (guard++ < MAX_PULL_PAGES) {
+            val page = fetchData(device, address, repo, "kind=category", cursor) ?: return applied
+            if (page.data.isEmpty()) return applied
+            applyRemotePayload(page)
+            applied += page.data.size
+            cursor = page.cursor
+            if (page.ended) break
+        }
+        return applied
+    }
+
+    private suspend fun pushDelta(payload: SyncRequest): Boolean {
+        if (payload.data.isEmpty()) return true
+        val devices = syncPreferences.getPairedDevices()
+        if (devices.isEmpty()) return true
+        return coroutineScope {
+            devices
+                .map { device -> async { pushToDevice(device, payload) } }
+                .awaitAll()
+                .all { it }
+        }
+    }
+
+    private suspend fun pushToDevice(device: PairedDevice, payload: SyncRequest): Boolean {
+        val address = resolveWithWait(device)
+        if (address == null) {
+            logcat(LogPriority.INFO) { "No address known for ${device.deviceName}, keeping delta push pending" }
+            return false
+        }
+        logcat(LogPriority.INFO) {
+            "Pushing ${payload.data.size} item(s) to ${device.deviceName}"
+        }
+        val chunks = payload.data.chunked(PUSH_PAGE_ITEMS)
+        var deviceDelivered = true
+        chunks.forEachIndexed { index, chunk ->
+            val page = SyncRequest(
+                root = 0,
+                data = chunk,
+                cursor = index + 1L,
+                ended = index == chunks.lastIndex,
+            )
+            if (!pushWithRetry(device, address, page)) deviceDelivered = false
+        }
+        if (!deviceDelivered) discoveredCache.remove(device.fingerprint)
+        return deviceDelivered
+    }
+
+    private suspend fun pushWithRetry(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        page: SyncRequest,
+    ): Boolean {
+        val started = System.currentTimeMillis()
+        val sent = postPush(device, address, page)
+        val elapsed = System.currentTimeMillis() - started
+        if (sent) {
+            logcat(LogPriority.INFO) {
+                "Pushed ${page.data.size} item(s) to ${device.deviceName} in ${elapsed} ms"
+            }
+            return true
+        }
+        logcat(LogPriority.WARN) {
+            "Push of ${page.data.size} item(s) to ${device.deviceName} failed after ${elapsed} ms"
+        }
+        return false
+    }
+
+    private suspend fun resolveWithWait(device: PairedDevice): DiscoveredDevice? {
+        resolve(device)?.let { return it }
+        resolveNow(device)?.let { return it }
+        if (!isDiscovering) startDiscovery()
+        val deadline = System.currentTimeMillis() + RESOLVE_WAIT_MS
+        while (System.currentTimeMillis() < deadline) {
+            delay(RESOLVE_POLL_MS)
+            resolve(device)?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun resolveNow(device: PairedDevice): DiscoveredDevice? {
+        val manager = nsdManager ?: return null
+        val info = NsdServiceInfo().apply {
+            serviceName = "$SERVICE_NAME_PREFIX-${device.fingerprint.take(8)}"
+            serviceType = SERVICE_TYPE
+        }
+        val result = CompletableDeferred<DiscoveredDevice?>()
+        val listener = object : NsdManager.ResolveListener {
+            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                result.complete(null)
+            }
+
+            override fun onServiceResolved(info: NsdServiceInfo) {
+                val ip = info.host?.hostAddress?.substringBefore('%')
+                if (ip == null) {
+                    result.complete(null)
+                    return
+                }
+                scope.launch {
+                    val discovered = fetchDeviceInfo(ip, info.port)
+                    if (discovered != null) cacheDiscovered(discovered)
+                    result.complete(discovered)
+                }
+            }
+        }
+        return try {
+            manager.resolveService(info, listener)
+            withTimeoutOrNull(RESOLVE_WAIT_MS) { result.await() }
+        } catch (e: Exception) {
+            logcat(LogPriority.DEBUG) { "On-demand resolve of ${device.deviceName} failed: ${e.message}" }
+            null
+        }
+    }
+
+    private suspend fun postPush(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        page: SyncRequest,
+    ): Boolean {
+        return try {
+            val body = Json.encodeToString(page)
             val timestamp = System.currentTimeMillis().toString()
             val signature = SyncCrypto.sign(
-                "progress\n$timestamp\n$body".toByteArray(Charsets.UTF_8),
+                "push\n$timestamp\n$body".toByteArray(Charsets.UTF_8),
                 SyncCrypto.decodePrivateKey(syncPreferences.privateKey()),
             )
-
             val request = Request.Builder()
-                .url(endpoint(address, "/api/v1/progress"))
+                .url(endpoint(address, "/api/v1/push"))
                 .deviceHeaders(timestamp, signature)
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-
-            client.newCall(request).execute().use { response ->
+            pushClient.newCall(request).execute().use { response ->
                 when {
                     response.isSuccessful -> {
-                        val remote = json.decodeFromString<SyncRequest>(response.body.string())
-                        applyRemotePayload(remote)
                         syncPreferences.updateLastSynced(device.publicKey)
-                        SyncResult.Success
+                        true
                     }
                     response.code == 403 || response.code == 404 -> {
                         logcat(LogPriority.INFO) { "${device.deviceName} no longer trusts this device" }
                         syncPreferences.removePairedDevice(device.publicKey)
                         bumpPairedDevices()
-                        SyncResult.Error("Peer removed this device")
+                        false
                     }
                     else -> {
                         val detail = runCatching { response.body.string().take(300) }.getOrDefault("")
                         logcat(LogPriority.WARN) {
-                            "${device.deviceName} rejected the exchange: HTTP ${response.code} $detail"
+                            "${device.deviceName} rejected the push: HTTP ${response.code} $detail"
                         }
-                        SyncResult.Error("HTTP ${response.code}")
+                        false
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e) { "Sync with ${device.deviceName} failed" }
-            SyncResult.Error(e.message ?: "Unknown error")
+            logcat(LogPriority.ERROR, e) { "Push to ${device.deviceName} failed" }
+            false
         }
     }
 
-    private suspend fun fetchManifest(
+    private suspend fun fetchRoot(
         device: PairedDevice,
         address: DiscoveredDevice,
-    ): SyncManifest? {
+        local: SyncRoot,
+    ): Long? {
+        return signedGet(device, address, "/api/v1/manifest?hash=${local.root}", "manifest", "")
+            .body()
+            ?.let { body ->
+                runCatching { json.decodeFromString<SyncManifest>(body).hash }.getOrNull()
+            }
+    }
+
+    private suspend fun fetchRepoManifest(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        repo: String,
+        local: SyncRoot,
+    ): RepoManifest? {
+        val localHash = local.repoManifest(repo)?.hash ?: 0L
+        val query = "repo=${encode(repo)}&hash=$localHash"
+        return when (val result = signedGet(device, address, "/api/v1/manifest?$query", "manifest", "")) {
+            is FetchResult.Body -> runCatching { json.decodeFromString<RepoManifest>(result.value) }.getOrNull()
+            FetchResult.NotFound -> RepoManifest()
+            FetchResult.Failed -> null
+        }
+    }
+
+    private suspend fun fetchEntryManifest(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        repo: String,
+        key: String,
+        local: SyncRoot,
+    ): EntryManifest? {
+        val localHash = local.entryManifest(repo, key)?.hash ?: 0L
+        val query = "repo=${encode(repo)}&entry=${encode(key)}&hash=$localHash"
+        return signedGet(device, address, "/api/v1/manifest?$query", "manifest", "").body()?.let { body ->
+            runCatching { json.decodeFromString<EntryManifest>(body) }.getOrNull()
+        }
+    }
+
+    private suspend fun fetchData(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        repo: String,
+        selector: String,
+        cursor: Long,
+    ): SyncRequest? {
+        val query = "repo=${encode(repo)}&$selector&cursor=$cursor&limit=${SyncRoot.MAX_PAGE_ITEMS}"
+        return signedGet(device, address, "/api/v1/data?$query", "data", query).body()?.let { body ->
+            runCatching { json.decodeFromString<SyncRequest>(body) }.getOrNull()
+        }
+    }
+
+    private fun FetchResult.body(): String? = (this as? FetchResult.Body)?.value
+
+    private suspend fun signedGet(
+        device: PairedDevice,
+        address: DiscoveredDevice,
+        path: String,
+        prefix: String,
+        query: String,
+    ): FetchResult {
         return try {
             val timestamp = System.currentTimeMillis().toString()
+            val signed = if (query.isEmpty()) "$prefix\n$timestamp" else "$prefix\n$timestamp\n$query"
             val signature = SyncCrypto.sign(
-                "manifest\n$timestamp".toByteArray(Charsets.UTF_8),
+                signed.toByteArray(Charsets.UTF_8),
                 SyncCrypto.decodePrivateKey(syncPreferences.privateKey()),
             )
             val request = Request.Builder()
-                .url(endpoint(address, "/api/v1/manifest"))
+                .url(endpoint(address, path))
                 .deviceHeaders(timestamp, signature)
                 .get()
                 .build()
 
-            httpClient().newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    if (response.code == 403) {
+            httpClient.newCall(request).execute().use { response ->
+                when {
+                    response.isSuccessful -> FetchResult.Body(response.body.string())
+                    response.code == 403 -> {
                         syncPreferences.removePairedDevice(device.publicKey)
                         bumpPairedDevices()
+                        FetchResult.Failed
                     }
-                    null
-                } else {
-                    json.decodeFromString<SyncManifest>(response.body.string())
+                    response.code == 404 -> FetchResult.NotFound
+                    else -> {
+                        logcat(LogPriority.DEBUG) {
+                            "${device.deviceName} answered HTTP ${response.code} on $path"
+                        }
+                        FetchResult.Failed
+                    }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            logcat(LogPriority.DEBUG) { "Could not fetch manifest from ${device.deviceName}: ${e.message}" }
-            null
+            logcat(LogPriority.DEBUG) { "Could not read $path from ${device.deviceName}: ${e.message}" }
+            FetchResult.Failed
         }
     }
 
@@ -1008,6 +1541,12 @@ class LocalNetworkSyncProvider(
         val scheme = if (secure) "https" else "http"
         val defaultPort = if (secure) 443 else 80
         return if (port == defaultPort) "$scheme://$host" else "$scheme://$host:$port"
+    }
+
+    private fun IncomingPairing.address(): String? {
+        if (ipAddress.isBlank() || port == 0) return null
+        val host = if (ipAddress.contains(':')) "[$ipAddress]" else ipAddress
+        return "http://$host:$port"
     }
 
     fun startDiscovery() {
@@ -1159,62 +1698,85 @@ class LocalNetworkSyncProvider(
     private fun handleClient(socket: Socket) {
         scope.launch {
             try {
-                val input = socket.inputStream.bufferedReader()
+                socket.soTimeout = CLIENT_IDLE_TIMEOUT_MS
+                val input = socket.inputStream.bufferedReader(Charsets.ISO_8859_1)
                 val output = socket.outputStream.bufferedWriter()
 
-                val requestLine = input.readLine() ?: return@launch
-                val headers = mutableMapOf<String, String>()
                 while (true) {
-                    val line = input.readLine() ?: break
-                    if (line.isEmpty()) break
-                    val parts = line.split(":", limit = 2)
-                    if (parts.size == 2) headers[parts[0].trim().lowercase()] = parts[1].trim()
-                }
+                    val requestLine = input.readLine() ?: return@launch
+                    val headers = mutableMapOf<String, String>()
+                    while (true) {
+                        val line = input.readLine() ?: break
+                        if (line.isEmpty()) break
+                        val parts = line.split(":", limit = 2)
+                        if (parts.size == 2) headers[parts[0].trim().lowercase()] = parts[1].trim()
+                    }
 
-                val path = requestLine.split(" ").getOrNull(1) ?: "/"
-                val clientIp = socket.inetAddress?.hostAddress ?: ""
-                val contentLength = (headers["content-length"]?.toIntOrNull() ?: 0).coerceIn(0, MAX_BODY_SIZE)
-
-                when {
-                    path == "/api/v1/info" && requestLine.startsWith("GET") -> {
-                        handleInfo(output)
-                    }
-                    path == "/api/v1/challenge" && requestLine.startsWith("GET") -> {
-                        handleChallenge(output)
-                    }
-                    path == "/api/v1/verify" && requestLine.startsWith("POST") -> {
-                        handleVerify(input, output, contentLength)
-                    }
-                    path == "/api/v1/pair" && requestLine.startsWith("POST") -> {
-                        handleSignedPair(input, output, contentLength, headers, clientIp)
-                    }
-                    path == "/api/v1/pair/request" && requestLine.startsWith("POST") -> {
-                        handlePairRequest(input, output, contentLength, clientIp)
-                    }
-                    path.startsWith("/api/v1/pair/status") && requestLine.startsWith("GET") -> {
-                        handlePairStatus(output, path)
-                    }
-                    path == "/api/v1/pair/cancel" && requestLine.startsWith("POST") -> {
-                        handlePairCancel(input, output, contentLength)
-                    }
-                    path == "/api/v1/unpair" && requestLine.startsWith("POST") -> {
-                        handleUnpairRequest(input, output, contentLength, headers)
-                    }
-                    path == "/api/v1/manifest" && requestLine.startsWith("GET") -> {
-                        handleManifest(output, headers)
-                    }
-                    path == "/api/v1/progress" && requestLine.startsWith("POST") -> {
-                        handleProgress(input, output, contentLength, headers)
-                    }
-                    else -> sendResponse(output, 404, "Not found")
+                    val path = requestLine.split(" ").getOrNull(1) ?: "/"
+                    val clientIp = socket.inetAddress?.hostAddress ?: ""
+                    val contentLength = (headers["content-length"]?.toIntOrNull() ?: 0)
+                        .coerceIn(0, MAX_BODY_SIZE)
+                    route(requestLine, path, headers, contentLength, clientIp, input, output)
                 }
+            } catch (e: SocketTimeoutException) {
+                logcat(LogPriority.DEBUG) { "Idle connection closed" }
             } catch (e: IOException) {
-                logcat(LogPriority.ERROR, e) { "Client handler error" }
+                logcat(LogPriority.DEBUG, e) { "Client handler error" }
             } finally {
                 try {
                     socket.close()
                 } catch (_: Exception) {}
             }
+        }
+    }
+
+    private suspend fun route(
+        requestLine: String,
+        path: String,
+        headers: Map<String, String>,
+        contentLength: Int,
+        clientIp: String,
+        input: BufferedReader,
+        output: BufferedWriter,
+    ) {
+        when {
+            path == "/api/v1/info" && requestLine.startsWith("GET") -> {
+                handleInfo(output)
+            }
+            path == "/api/v1/challenge" && requestLine.startsWith("GET") -> {
+                handleChallenge(output)
+            }
+            path == "/api/v1/verify" && requestLine.startsWith("POST") -> {
+                handleVerify(input, output, contentLength)
+            }
+            path == "/api/v1/pair" && requestLine.startsWith("POST") -> {
+                handleSignedPair(input, output, contentLength, headers, clientIp)
+            }
+            path == "/api/v1/pair/request" && requestLine.startsWith("POST") -> {
+                handlePairRequest(input, output, contentLength, clientIp)
+            }
+            path.startsWith("/api/v1/pair/status") && requestLine.startsWith("GET") -> {
+                handlePairStatus(output, path)
+            }
+            path == "/api/v1/pair/cancel" && requestLine.startsWith("POST") -> {
+                handlePairCancel(input, output, contentLength)
+            }
+            path == "/api/v1/unpair" && requestLine.startsWith("POST") -> {
+                handleUnpairRequest(input, output, contentLength, headers)
+            }
+            path == "/api/v1/manifest" && requestLine.startsWith("GET") -> {
+                handleManifest(output, headers, null, clientIp)
+            }
+            path.startsWith("/api/v1/manifest?") && requestLine.startsWith("GET") -> {
+                handleManifest(output, headers, path.substringAfter('?'), clientIp)
+            }
+            path.startsWith("/api/v1/data") && requestLine.startsWith("GET") -> {
+                handleData(output, headers, path.substringAfter('?', ""), clientIp)
+            }
+            path == "/api/v1/push" && requestLine.startsWith("POST") -> {
+                handlePush(input, output, contentLength, headers, clientIp)
+            }
+            else -> sendResponse(output, 404, "Not found")
         }
     }
 
@@ -1317,6 +1879,7 @@ class LocalNetworkSyncProvider(
             publicKey = request.publicKey,
             challenge = request.challenge,
             ipAddress = clientIp,
+            port = request.port,
         )
         publishSessionStatus(sessionId, "pending")
         logcat(LogPriority.INFO) { "Pairing request from ${request.deviceName} (session $sessionId)" }
@@ -1373,6 +1936,7 @@ class LocalNetworkSyncProvider(
 
         val deviceName = headers["x-device-name"].orEmpty().ifBlank { "device" }
         val deviceType = DeviceType.normalize(headers["x-device-type"])
+        val devicePort = headers["x-device-port"]?.toIntOrNull() ?: 0
         val sessionId = java.util.UUID.randomUUID().toString()
         pendingSession = PendingSession(
             id = sessionId,
@@ -1393,6 +1957,7 @@ class LocalNetworkSyncProvider(
             publicKey = publicKey,
             challenge = "",
             ipAddress = clientIp,
+            port = devicePort,
         )
         publishSessionStatus(sessionId, "pending")
         logcat(LogPriority.INFO) { "Pairing request from $deviceName (session $sessionId)" }
@@ -1496,51 +2061,21 @@ class LocalNetworkSyncProvider(
         sendResponse(output, 200, "{\"status\":\"ok\"}")
     }
 
-    private suspend fun handleProgress(
+    private suspend fun handlePush(
         input: BufferedReader,
         output: BufferedWriter,
         contentLength: Int,
         headers: Map<String, String>,
+        clientIp: String,
     ) {
         val body = readBody(input, contentLength)
-        val publicKey = headers["x-public-key"]
-        val timestamp = headers["x-timestamp"]?.toLongOrNull()
-        val signature = headers["x-signature"]
-        if (publicKey.isNullOrBlank() || timestamp == null || signature.isNullOrBlank()) {
-            sendResponse(output, 401, "Unauthorized")
-            return
-        }
+        val publicKey = authorize(output, headers, "push", body, clientIp) ?: return
 
-        if (syncPreferences.getPairedDevices().none { it.publicKey == publicKey }) {
-            sendResponse(output, 403, "Forbidden")
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        if (kotlin.math.abs(now - timestamp) > SYNC_REQUEST_WINDOW_MS) {
-            sendResponse(output, 401, "Expired request")
-            return
-        }
-
-        val isValid = try {
-            SyncCrypto.verify(
-                "progress\n$timestamp\n$body".toByteArray(Charsets.UTF_8),
-                signature,
-                SyncCrypto.decodePublicKey(publicKey),
-            )
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e) { "Progress signature verification failed" }
-            false
-        }
-        if (!isValid) {
-            sendResponse(output, 403, "Invalid signature")
-            return
-        }
-
+        val started = System.currentTimeMillis()
         val remote = try {
             json.decodeFromString<SyncRequest>(body)
         } catch (e: Exception) {
-            logcat(LogPriority.WARN, e) { "Could not decode the sync payload (${body.length} chars)" }
+            logcat(LogPriority.WARN, e) { "Could not decode the pushed payload (${body.length} chars)" }
             null
         }
         if (remote == null) {
@@ -1549,46 +2084,161 @@ class LocalNetworkSyncProvider(
         }
 
         applyRemotePayload(remote)
-        syncPreferences.updateLastSynced(publicKey, now)
-        val response = SyncRoot.load(sources).subset(remote)
+        syncPreferences.updateLastSynced(publicKey)
         logcat(LogPriority.INFO) {
-            "Progress exchanged for ${response.data.size} entries"
+            "Received ${remote.data.size} pushed item(s) (ended=${remote.ended}) in ${System.currentTimeMillis() - started} ms"
         }
-        sendResponse(output, 200, Json.encodeToString(response))
+        sendResponse(output, 200, "{\"status\":\"ok\"}")
     }
 
-    private suspend fun handleManifest(output: BufferedWriter, headers: Map<String, String>) {
+    private suspend fun handleManifest(
+        output: BufferedWriter,
+        headers: Map<String, String>,
+        query: String?,
+        clientIp: String,
+    ) {
+        authorize(output, headers, "manifest", "", clientIp) ?: return
+
+        val params = parseQuery(query)
+        val root = rootSnapshot()
+        val repo = params["repo"]
+        val entry = params["entry"]
+
+        when {
+            repo == null -> sendResponse(output, 200, Json.encodeToString(SyncManifest(hash = root.root)))
+            entry == null -> {
+                val manifest = root.repoManifest(repo)
+                    ?: return sendResponse(output, 404, "Unknown repo")
+                sendResponse(output, 200, Json.encodeToString(manifest))
+            }
+            else -> {
+                val manifest = root.entryManifest(repo, entry)
+                    ?: return sendResponse(output, 404, "Unknown entry")
+                sendResponse(output, 200, Json.encodeToString(manifest))
+            }
+        }
+    }
+
+    private suspend fun handleData(
+        output: BufferedWriter,
+        headers: Map<String, String>,
+        query: String,
+        clientIp: String,
+    ) {
+        authorize(output, headers, "data", query, clientIp) ?: return
+
+        val params = parseQuery(query)
+        val repo = params["repo"] ?: return sendResponse(output, 400, "Missing repo")
+        val cursor = params["cursor"]?.toLongOrNull() ?: 0L
+        val limit = params["limit"]?.toIntOrNull() ?: SyncRoot.MAX_PAGE_ITEMS
+        val root = rootSnapshot()
+
+        val page = if (params["kind"] == SyncItemCategory.KIND) {
+            root.categoryData(repo, cursor, limit)
+        } else {
+            val entry = params["entry"] ?: return sendResponse(output, 400, "Missing entry")
+            root.dataFor(repo, entry, cursor, limit)
+        }
+
+        sendResponse(output, 200, Json.encodeToString(page))
+    }
+
+    private suspend fun rootSnapshot(): SyncRoot {
+        rootCache?.let { cached ->
+            if (System.currentTimeMillis() - rootCacheTime < ROOT_CACHE_TTL_MS) return cached
+        }
+        val loaded = SyncRoot.load(sources, syncPreferences)
+        rootCache = loaded
+        rootCacheTime = System.currentTimeMillis()
+        return loaded
+    }
+
+    private fun invalidateRoot() {
+        rootCache = null
+        rootCacheTime = 0L
+    }
+
+    private suspend fun authorize(
+        output: BufferedWriter,
+        headers: Map<String, String>,
+        prefix: String,
+        payload: String,
+        clientIp: String,
+    ): String? {
         val publicKey = headers["x-public-key"]
         val timestamp = headers["x-timestamp"]?.toLongOrNull()
         val signature = headers["x-signature"]
         if (publicKey.isNullOrBlank() || timestamp == null || signature.isNullOrBlank()) {
             sendResponse(output, 401, "Unauthorized")
-            return
+            return null
         }
         if (syncPreferences.getPairedDevices().none { it.publicKey == publicKey }) {
             sendResponse(output, 403, "Forbidden")
-            return
+            return null
         }
         if (kotlin.math.abs(System.currentTimeMillis() - timestamp) > SYNC_REQUEST_WINDOW_MS) {
             sendResponse(output, 401, "Expired request")
-            return
+            return null
         }
 
+        val signed = if (payload.isEmpty()) "$prefix\n$timestamp" else "$prefix\n$timestamp\n$payload"
         val isValid = try {
             SyncCrypto.verify(
-                "manifest\n$timestamp".toByteArray(Charsets.UTF_8),
+                signed.toByteArray(Charsets.UTF_8),
                 signature,
                 SyncCrypto.decodePublicKey(publicKey),
             )
         } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Signature verification failed for $prefix" }
             false
         }
         if (!isValid) {
             sendResponse(output, 403, "Invalid signature")
-            return
+            return null
         }
+        rememberPeerAddress(publicKey, clientIp, headers["x-device-port"])
+        return publicKey
+    }
 
-        sendResponse(output, 200, Json.encodeToString(SyncRoot.load(sources).manifest))
+    private fun rememberPeerAddress(publicKey: String, ip: String, portHeader: String?) {
+        if (ip.isBlank()) return
+        val device = syncPreferences.getPairedDevices().firstOrNull { it.publicKey == publicKey } ?: return
+        val port = portHeader?.toIntOrNull()?.takeIf { it in 1..65535 } ?: syncPreferences.localPort()
+        val address = if (port == 80) "http://$ip" else "http://$ip:$port"
+        if (device.address != address) {
+            syncPreferences.refreshPairedDevice(
+                publicKey = device.publicKey,
+                deviceName = device.deviceName,
+                deviceType = device.deviceType,
+                address = address,
+            )
+            bumpPairedDevices()
+        }
+        val cached = discoveredCache[device.fingerprint]
+        if (cached?.ipAddress != ip || cached.port != port) {
+            cacheDiscovered(
+                DiscoveredDevice(
+                    publicKey = device.publicKey,
+                    deviceName = device.deviceName,
+                    ipAddress = ip,
+                    port = port,
+                    deviceType = DeviceType.normalize(device.deviceType),
+                ),
+            )
+        }
+    }
+
+    private fun parseQuery(query: String?): Map<String, String> {
+        if (query.isNullOrBlank()) return emptyMap()
+        return query.split('&').mapNotNull { part ->
+            val index = part.indexOf('=')
+            if (index <= 0) {
+                null
+            } else {
+                URLDecoder.decode(part.substring(0, index), "UTF-8") to
+                    URLDecoder.decode(part.substring(index + 1), "UTF-8")
+            }
+        }.toMap()
     }
 
     private fun readBody(input: BufferedReader, contentLength: Int): String {
@@ -1600,7 +2250,7 @@ class LocalNetworkSyncProvider(
             if (r == -1) break
             read += r
         }
-        return String(buffer, 0, read)
+        return String(buffer, 0, read).toByteArray(Charsets.ISO_8859_1).toString(Charsets.UTF_8)
     }
 
     private fun sendResponse(output: BufferedWriter, statusCode: Int, body: String) {
@@ -1608,7 +2258,7 @@ class LocalNetworkSyncProvider(
         output.write("HTTP/1.1 $statusCode ${reasonPhrase(statusCode)}\r\n")
         output.write("Content-Type: application/json\r\n")
         output.write("Content-Length: ${payload.size}\r\n")
-        output.write("Connection: close\r\n")
+        output.write("Connection: keep-alive\r\n")
         output.write("\r\n")
         output.write(String(payload, Charsets.UTF_8))
         output.flush()
@@ -1673,6 +2323,7 @@ class LocalNetworkSyncProvider(
         val publicKey: String,
         val challenge: String,
         val ipAddress: String,
+        val port: Int = 0,
     )
 
     data class OutgoingPairing(
@@ -1706,6 +2357,7 @@ class LocalNetworkSyncProvider(
         val publicKey: String,
         val deviceName: String,
         val deviceType: String = DeviceType.UNKNOWN,
+        val port: Int = 0,
         val code: String,
         val challenge: String,
         val signature: String,
@@ -1733,14 +2385,15 @@ class LocalNetworkSyncProvider(
         private const val SERVICE_TYPE = "_aniyomi-sync._tcp."
         private const val SERVICE_NAME_PREFIX = "AniyomiSync"
         private const val MAX_BODY_SIZE = 2 * 1024 * 1024
-        private const val DELTA_COALESCE_MS = 300L
+        private const val CLIENT_IDLE_TIMEOUT_MS = 360_000
+        private const val PUSH_PAGE_ITEMS = SyncRoot.MAX_PAGE_ITEMS
+        private const val MAX_PULL_PAGES = 512
         private const val SOFT_SYNC_INTERVAL_MS = 60_000L
         private const val SOFT_SYNC_SETTLE_MS = 500L
         private const val VALIDATION_POLL_MS = 2_000L
         private const val VALIDATION_TIMEOUT_MS = 120_000L
         private const val SOCKET_RETRY_BASE_MS = 3_000L
         private const val SOCKET_RETRY_MAX_MS = 60_000L
-        private const val REMOTE_ECHO_GUARD_MS = 2_000L
         private const val MAX_APPLIED_HASHES = 20_000
         private const val PAIR_PAIRED = "paired"
         private const val PAIR_PASSWORD = "password_required"
@@ -1752,10 +2405,22 @@ class LocalNetworkSyncProvider(
         private const val PAIRING_TIMEOUT_MS = 120_000L
         private const val PAIR_STATUS_WAIT_MS = 25_000L
         private const val SOFT_POLL_INTERVAL_MS = 5_000L
+        private const val RESOLVE_WAIT_MS = 3_000L
+        private const val RESOLVE_POLL_MS = 250L
+        private const val ROOT_CACHE_TTL_MS = 15_000L
+        private const val SYNC_REQUEST_MIN_INTERVAL_MS = 5_000L
         private const val SYNC_REQUEST_WINDOW_MS = 5 * 60 * 1000L
         private val json = Json { ignoreUnknownKeys = true }
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
+}
+
+sealed interface FetchResult {
+    data class Body(val value: String) : FetchResult
+
+    data object NotFound : FetchResult
+
+    data object Failed : FetchResult
 }
 
 sealed interface ConnectResult {
@@ -1771,6 +2436,7 @@ sealed interface ConnectResult {
         val address: String,
         val session: String,
         val deviceName: String,
+        val deviceType: String = DeviceType.UNKNOWN,
     ) : ConnectResult
 
     data class Failure(val reason: String) : ConnectResult

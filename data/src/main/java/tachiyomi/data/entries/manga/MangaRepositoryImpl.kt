@@ -2,6 +2,9 @@ package tachiyomi.data.entries.manga
 
 import kotlinx.coroutines.flow.Flow
 import logcat.LogPriority
+import tachiyomi.core.common.sync.LocalSyncTrigger
+import tachiyomi.core.common.sync.SyncChange
+import tachiyomi.core.common.sync.SyncFieldKeys
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.data.MangaUpdateStrategyColumnAdapter
 import tachiyomi.data.StringListColumnAdapter
@@ -15,6 +18,7 @@ import java.time.ZoneId
 
 class MangaRepositoryImpl(
     private val handler: MangaDatabaseHandler,
+    private val syncRepo: String,
 ) : MangaRepository {
 
     override suspend fun getMangaById(id: Long): Manga {
@@ -95,6 +99,9 @@ class MangaRepositoryImpl(
                 mangas_categoriesQueries.insert(mangaId, categoryId)
             }
         }
+        LocalSyncTrigger.notifyChange(
+            SyncChange.Entry(repo = syncRepo, id = mangaId, fields = setOf(SyncFieldKeys.CATEGORIES)),
+        )
     }
 
     override suspend fun insertManga(manga: Manga): Long? {
@@ -127,7 +134,9 @@ class MangaRepositoryImpl(
 
     override suspend fun updateManga(update: MangaUpdate): Boolean {
         return try {
+            val previous = previousFavorite(update)
             partialUpdateManga(update)
+            notifyFavorite(update.id, update.favorite, previous)
             true
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
@@ -137,12 +146,26 @@ class MangaRepositoryImpl(
 
     override suspend fun updateAllManga(mangaUpdates: List<MangaUpdate>): Boolean {
         return try {
+            val previous = mangaUpdates.associate { it.id to previousFavorite(it) }
             partialUpdateManga(*mangaUpdates.toTypedArray())
+            mangaUpdates.forEach { notifyFavorite(it.id, it.favorite, previous[it.id]) }
             true
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             false
         }
+    }
+
+    private suspend fun previousFavorite(update: MangaUpdate): Boolean? {
+        if (update.favorite == null) return null
+        return runCatching { getMangaById(update.id) }.getOrNull()?.favorite
+    }
+
+    private fun notifyFavorite(mangaId: Long, favorite: Boolean?, previous: Boolean?) {
+        if (favorite == null || favorite == previous) return
+        LocalSyncTrigger.notifyChange(
+            SyncChange.Entry(repo = syncRepo, id = mangaId, fields = setOf(SyncFieldKeys.FAVORITE)),
+        )
     }
 
     private suspend fun partialUpdateManga(vararg mangaUpdates: MangaUpdate) {

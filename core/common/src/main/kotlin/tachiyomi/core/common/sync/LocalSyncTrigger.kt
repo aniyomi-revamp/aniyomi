@@ -4,14 +4,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 
-data class SyncChange(
-    val repo: String,
-    val id: Long,
-    val seen: Boolean = false,
-    val bookmark: Boolean = false,
-    val position: Boolean = false,
-)
-
 object LocalSyncTrigger {
     private val _changes = MutableSharedFlow<SyncChange>(extraBufferCapacity = 64)
     val changes: SharedFlow<SyncChange> = _changes.asSharedFlow()
@@ -20,7 +12,13 @@ object LocalSyncTrigger {
     var muted: Boolean = false
 
     fun notifyChange(change: SyncChange) {
-        if (muted || change.id <= 0) return
+        if (muted) return
+        val valid = when (change) {
+            is SyncChange.Items -> change.ids.isNotEmpty() && change.fields.isNotEmpty()
+            is SyncChange.Entry -> change.id > 0 && change.fields.isNotEmpty()
+            is SyncChange.Categories -> true
+        }
+        if (!valid) return
         _changes.tryEmit(change)
     }
 }

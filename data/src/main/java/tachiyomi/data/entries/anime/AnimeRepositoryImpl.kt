@@ -3,6 +3,9 @@ package tachiyomi.data.entries.anime
 import aniyomi.domain.anime.SeasonAnime
 import kotlinx.coroutines.flow.Flow
 import logcat.LogPriority
+import tachiyomi.core.common.sync.LocalSyncTrigger
+import tachiyomi.core.common.sync.SyncChange
+import tachiyomi.core.common.sync.SyncFieldKeys
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.data.AnimeUpdateStrategyColumnAdapter
 import tachiyomi.data.FetchTypeColumnAdapter
@@ -19,6 +22,7 @@ import java.time.ZoneId
 
 class AnimeRepositoryImpl(
     private val handler: AnimeDatabaseHandler,
+    private val syncRepo: String,
 ) : AnimeRepository {
 
     override suspend fun getAnimeById(id: Long): Anime {
@@ -99,6 +103,9 @@ class AnimeRepositoryImpl(
                 animes_categoriesQueries.insert(animeId, categoryId)
             }
         }
+        LocalSyncTrigger.notifyChange(
+            SyncChange.Entry(repo = syncRepo, id = animeId, fields = setOf(SyncFieldKeys.CATEGORIES)),
+        )
     }
 
     override suspend fun insertAnime(anime: Anime): Long? {
@@ -139,7 +146,9 @@ class AnimeRepositoryImpl(
 
     override suspend fun updateAnime(update: AnimeUpdate): Boolean {
         return try {
+            val previous = previousFavorite(update)
             partialUpdateAnime(update)
+            notifyFavorite(update.id, update.favorite, previous)
             true
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
@@ -149,12 +158,26 @@ class AnimeRepositoryImpl(
 
     override suspend fun updateAllAnime(animeUpdates: List<AnimeUpdate>): Boolean {
         return try {
+            val previous = animeUpdates.associate { it.id to previousFavorite(it) }
             partialUpdateAnime(*animeUpdates.toTypedArray())
+            animeUpdates.forEach { notifyFavorite(it.id, it.favorite, previous[it.id]) }
             true
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             false
         }
+    }
+
+    private suspend fun previousFavorite(update: AnimeUpdate): Boolean? {
+        if (update.favorite == null) return null
+        return runCatching { getAnimeById(update.id) }.getOrNull()?.favorite
+    }
+
+    private fun notifyFavorite(animeId: Long, favorite: Boolean?, previous: Boolean?) {
+        if (favorite == null || favorite == previous) return
+        LocalSyncTrigger.notifyChange(
+            SyncChange.Entry(repo = syncRepo, id = animeId, fields = setOf(SyncFieldKeys.FAVORITE)),
+        )
     }
 
     override suspend fun getAnimeSeasonsById(parentId: Long): List<SeasonAnime> {

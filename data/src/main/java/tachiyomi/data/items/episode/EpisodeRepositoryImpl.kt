@@ -6,6 +6,7 @@ import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.core.common.sync.LocalSyncTrigger
 import tachiyomi.core.common.sync.SyncChange
+import tachiyomi.core.common.sync.SyncFieldKeys
 import tachiyomi.data.MemoColumnAdapter
 import tachiyomi.data.handlers.anime.AnimeDatabaseHandler
 import tachiyomi.domain.items.episode.model.Episode
@@ -51,31 +52,32 @@ class EpisodeRepositoryImpl(
     }
 
     override suspend fun updateEpisode(episodeUpdate: EpisodeUpdate) {
+        val current = getEpisodeById(episodeUpdate.id)
         partialUpdate(episodeUpdate)
-        LocalSyncTrigger.notifyChange(
-            SyncChange(
-                repo = syncRepo,
-                id = episodeUpdate.id,
-                seen = episodeUpdate.seen != null,
-                bookmark = episodeUpdate.bookmark != null,
-                position = episodeUpdate.lastSecondSeen != null,
-            ),
-        )
+        notifyChange(episodeUpdate, current)
     }
 
     override suspend fun updateAllEpisodes(episodeUpdates: List<EpisodeUpdate>) {
+        val previous = episodeUpdates.associate { it.id to getEpisodeById(it.id) }
         partialUpdate(*episodeUpdates.toTypedArray())
-        episodeUpdates.forEach { episodeUpdate ->
-            LocalSyncTrigger.notifyChange(
-                SyncChange(
-                    repo = syncRepo,
-                    id = episodeUpdate.id,
-                    seen = episodeUpdate.seen != null,
-                    bookmark = episodeUpdate.bookmark != null,
-                    position = episodeUpdate.lastSecondSeen != null,
-                ),
-            )
+        episodeUpdates.forEach { episodeUpdate -> notifyChange(episodeUpdate, previous[episodeUpdate.id]) }
+    }
+
+    private fun notifyChange(episodeUpdate: EpisodeUpdate, current: Episode?) {
+        val fields = buildSet {
+            if (episodeUpdate.seen != null && episodeUpdate.seen != current?.seen) add(SyncFieldKeys.SEEN)
+            if (episodeUpdate.bookmark != null && episodeUpdate.bookmark != current?.bookmark) {
+                add(SyncFieldKeys.BOOKMARK)
+            }
+            if (episodeUpdate.lastSecondSeen != null && episodeUpdate.lastSecondSeen != current?.lastSecondSeen) {
+                add(SyncFieldKeys.POSITION)
+            }
+            if (episodeUpdate.fillermark != null && episodeUpdate.fillermark != current?.fillermark) {
+                add(SyncFieldKeys.FILLER)
+            }
         }
+        if (fields.isEmpty()) return
+        LocalSyncTrigger.notifyChange(SyncChange.Items(syncRepo, setOf(episodeUpdate.id), fields))
     }
 
     private suspend fun partialUpdate(vararg episodeUpdates: EpisodeUpdate) {

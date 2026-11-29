@@ -4,20 +4,28 @@ interface SyncSource {
     val repo: String
 
     val kind: String
+    fun entryFieldTimesKey(entryId: Long): String = "entry:$entryId"
 
-    fun timesKey(itemId: Long): String = "$kind:$itemId"
+    suspend fun readEntries(): List<SyncItemUpdate>
 
-    suspend fun load(): List<SyncItemState>
+    suspend fun readEntries(entryIds: Set<Long>): List<SyncItemUpdate>
 
-    suspend fun loadByIds(entryIds: Set<Long>): List<SyncItemState>
+    fun itemFieldTimesKey(itemId: Long): String = "$kind:$itemId"
 
-    suspend fun apply(items: List<SyncItemState>)
+    suspend fun readItems(itemIds: Set<Long>): List<SyncItemUpdate>
 
-    suspend fun categories(): List<SyncCategory>
+    suspend fun applyItems(items: List<SyncItemUpdate>)
+
+    suspend fun applyDeletes(deletes: List<SyncItemDelete>)
+
+    suspend fun readCategories(): List<SyncCategory>
 
     suspend fun applyCategories(categories: List<SyncCategory>)
 
-    suspend fun entryIdOf(itemId: Long): Long?
+    suspend fun applyCategoryDeletes(deletes: List<SyncItemCategoryDelete>)
 
-    suspend fun entryIdOfRef(ref: SyncEntryRef): Long?
+    companion object {
+        const val ITEM_KIND = "item"
+        const val ENTRY_KIND = "entry"
+    }
 }

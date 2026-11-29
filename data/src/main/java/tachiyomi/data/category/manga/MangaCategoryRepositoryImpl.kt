@@ -1,6 +1,8 @@
 package tachiyomi.data.category.manga
 
 import kotlinx.coroutines.flow.Flow
+import tachiyomi.core.common.sync.LocalSyncTrigger
+import tachiyomi.core.common.sync.SyncChange
 import tachiyomi.data.Database
 import tachiyomi.data.handlers.manga.MangaDatabaseHandler
 import tachiyomi.domain.category.manga.repository.MangaCategoryRepository
@@ -9,6 +11,7 @@ import tachiyomi.domain.category.model.CategoryUpdate
 
 class MangaCategoryRepositoryImpl(
     private val handler: MangaDatabaseHandler,
+    private val syncRepo: String,
 ) : MangaCategoryRepository {
 
     override suspend fun getMangaCategory(id: Long): Category? {
@@ -63,19 +66,32 @@ class MangaCategoryRepositoryImpl(
                 flags = category.flags,
             )
         }
+        notifyCategories()
     }
 
     override suspend fun updatePartialMangaCategory(update: CategoryUpdate) {
+        val renamed = renamedAway(listOf(update))
         handler.await {
             updatePartialBlocking(update)
         }
+        notifyCategories(deleted = renamed)
     }
 
     override suspend fun updatePartialMangaCategories(updates: List<CategoryUpdate>) {
+        val renamed = renamedAway(updates)
         handler.await(inTransaction = true) {
             for (update in updates) {
                 updatePartialBlocking(update)
             }
+        }
+        if (updates.isNotEmpty()) notifyCategories(deleted = renamed)
+    }
+
+    private suspend fun renamedAway(updates: List<CategoryUpdate>): List<String> {
+        return updates.mapNotNull { update ->
+            val name = update.name ?: return@mapNotNull null
+            val previous = runCatching { getMangaCategory(update.id) }.getOrNull()?.name
+            previous?.takeIf { it != name }
         }
     }
 
@@ -93,14 +109,21 @@ class MangaCategoryRepositoryImpl(
         handler.await {
             categoriesQueries.updateAllFlags(flags)
         }
+        notifyCategories()
     }
 
     override suspend fun deleteMangaCategory(categoryId: Long) {
+        val name = runCatching { getMangaCategory(categoryId) }.getOrNull()?.name
         handler.await {
             categoriesQueries.delete(
                 categoryId = categoryId,
             )
         }
+        notifyCategories(deleted = listOfNotNull(name))
+    }
+
+    private fun notifyCategories(deleted: List<String> = emptyList()) {
+        LocalSyncTrigger.notifyChange(SyncChange.Categories(syncRepo, deleted.toSet()))
     }
 
     private fun mapCategory(

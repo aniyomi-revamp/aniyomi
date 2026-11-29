@@ -109,6 +109,19 @@ class SyncScreen : Screen() {
             syncManager.refreshPairedDevices()
         }
 
+        LaunchedEffect(Unit) {
+            syncManager.syncEvents.collect { result ->
+                when (result) {
+                    is SyncResult.Success -> {
+                        context.toast(MR.strings.sync_success)
+                        syncManager.refreshPairedDevices()
+                    }
+                    is SyncResult.Error -> context.toast(MR.strings.sync_error)
+                    else -> {}
+                }
+            }
+        }
+
         LaunchedEffect(waitingPrompt) {
             val waiting = waitingPrompt ?: return@LaunchedEffect
             val result = localProvider.awaitValidation(waiting)
@@ -231,19 +244,9 @@ class SyncScreen : Screen() {
                         pairedDevices.forEach { device ->
                             PairedDeviceItem(
                                 device = device,
+                                syncing = (syncState as? SyncManager.SyncState.Syncing)?.deviceName == device.deviceName,
                                 onSync = {
-                                    scope.launch {
-                                        when (syncManager.syncWithDevice(device)) {
-                                            is SyncResult.Success -> {
-                                                context.toast(MR.strings.sync_success)
-                                                syncManager.refreshPairedDevices()
-                                            }
-                                            is SyncResult.Error -> {
-                                                context.toast(MR.strings.sync_error)
-                                            }
-                                            else -> {}
-                                        }
-                                    }
+                                    syncManager.startSyncWithDevice(device)
                                 },
                                 onUnpair = {
                                     localProvider.unpairDevice(device.publicKey)
@@ -567,6 +570,7 @@ private fun deviceTypeIcon(type: String): androidx.compose.ui.graphics.vector.Im
 @Composable
 private fun PairedDeviceItem(
     device: PairedDevice,
+    syncing: Boolean,
     onSync: () -> Unit,
     onUnpair: () -> Unit,
 ) {
@@ -606,7 +610,7 @@ private fun PairedDeviceItem(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onSync) {
+            IconButton(onClick = onSync, enabled = !syncing) {
                 Icon(imageVector = Icons.Default.Sync, contentDescription = null)
             }
             IconButton(onClick = onUnpair) {

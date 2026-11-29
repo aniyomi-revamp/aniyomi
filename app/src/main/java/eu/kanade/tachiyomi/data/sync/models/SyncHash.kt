@@ -30,21 +30,11 @@ object SyncHash {
         return hash
     }
 
-    fun itemHash(
-        number: Double,
-        flags: Map<String, Boolean>,
-        values: Map<String, Long>,
-    ): Long {
-        return of(number, fold(flagHashes(flags)), fold(valueHashes(values)))
+    fun item(fields: Iterable<SyncField>): Long {
+        return fold(fields.sortedBy { it.key }.map { it.hash })
     }
 
-    private fun flagHashes(flags: Map<String, Boolean>): List<Long> {
-        return flags.keys.sorted().map { of(it, flags.getValue(it)) }
-    }
-
-    private fun valueHashes(values: Map<String, Long>): List<Long> {
-        return values.keys.sorted().map { of(it, values.getValue(it)) }
-    }
+    fun field(key: String, value: SyncValue): Long = of(key, value)
 
     fun debug(hash: Long): String = hash.toULong().toString(16).padStart(16, '0')
 
@@ -54,6 +44,10 @@ object SyncHash {
         is Int -> part.toLong()
         is Double -> part.toRawBits()
         is Boolean -> if (part) 1L else 0L
+        is SyncValue.Flag -> if (part.value) 1L else 0L
+        is SyncValue.Count -> part.value
+        is SyncValue.Text -> text(part.value)
+        is SyncValue.Names -> fold(part.value.sorted().map { text(it) })
         is Number -> part.toLong()
         else -> text(part.toString())
     }

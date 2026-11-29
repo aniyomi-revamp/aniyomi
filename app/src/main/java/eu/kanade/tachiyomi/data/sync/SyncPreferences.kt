@@ -1,6 +1,11 @@
 package eu.kanade.tachiyomi.data.sync
 
 import eu.kanade.tachiyomi.data.sync.models.FieldTimesStore
+import eu.kanade.tachiyomi.data.sync.models.SyncEntryRef
+import eu.kanade.tachiyomi.data.sync.models.SyncHash
+import eu.kanade.tachiyomi.data.sync.models.SyncItemCategoryDelete
+import eu.kanade.tachiyomi.data.sync.models.SyncItemDelete
+import eu.kanade.tachiyomi.data.sync.models.SyncStateStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -8,7 +13,7 @@ import kotlinx.serialization.json.Json
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
 
-class SyncPreferences(private val preferenceStore: PreferenceStore) : FieldTimesStore {
+class SyncPreferences(private val preferenceStore: PreferenceStore) : FieldTimesStore, SyncStateStore {
 
     fun deviceId(): String {
         return fingerprint()
@@ -92,18 +97,18 @@ class SyncPreferences(private val preferenceStore: PreferenceStore) : FieldTimes
 
     fun markFields(
         key: String,
-        fields: Map<String, Boolean> = emptyMap(),
+        fields: Set<String>,
         at: Long = System.currentTimeMillis(),
     ) {
-        val marked = fields.filterValues { it }.keys
-        if (marked.isEmpty()) return
-        update(key) { it.marked(marked, at) }
+        if (fields.isEmpty()) return
+        update(key) { it.marked(fields, at) }
     }
 
     override fun mergeFieldTimes(key: String, times: Map<String, Long>) {
         mergeFieldTimes(mapOf(key to times))
     }
 
+    @Synchronized
     override fun mergeFieldTimes(entries: Map<String, Map<String, Long>>) {
         if (entries.isEmpty()) return
         val map = fieldTimesMap().toMutableMap()
@@ -119,6 +124,7 @@ class SyncPreferences(private val preferenceStore: PreferenceStore) : FieldTimes
         if (changed) saveFieldTimes(map)
     }
 
+    @Synchronized
     private fun update(key: String, transform: (FieldTimes) -> FieldTimes) {
         val map = fieldTimesMap().toMutableMap()
         val current = map[key] ?: FieldTimes()
@@ -157,6 +163,154 @@ class SyncPreferences(private val preferenceStore: PreferenceStore) : FieldTimes
         preferenceStore.getString(KEY_FIELD_TIMES, "").set(Json.encodeToString(map))
     }
 
+    override fun knownEntries(repo: String): Map<String, SyncEntryRef> = knownEntriesMap()[repo].orEmpty()
+
+    override fun saveKnownEntries(repo: String, entries: Map<String, SyncEntryRef>) {
+        val map = knownEntriesMap()
+        if (map[repo] == entries) return
+        saveKnownEntriesMap(map + (repo to entries))
+    }
+
+    override fun deletes(repo: String): Map<String, SyncItemDelete> = deletesMap()[repo].orEmpty()
+
+    override fun saveDeletes(repo: String, deletes: Map<String, SyncItemDelete>) {
+        val map = deletesMap()
+        if (map[repo] == deletes) return
+        saveDeletesMap(map + (repo to deletes))
+    }
+
+    override fun addDelete(repo: String, delete: SyncItemDelete) {
+        val map = deletesMap()
+        val forRepo = map[repo].orEmpty().toMutableMap()
+        val key = delete.ref.key.toString()
+        val existing = forRepo[key]
+        if (existing != null && existing.time >= delete.time) return
+        forRepo[key] = delete
+        saveDeletesMap(map + (repo to forRepo))
+    }
+
+    override fun removeDelete(repo: String, key: String) {
+        val map = deletesMap()
+        val forRepo = map[repo] ?: return
+        if (key !in forRepo) return
+        val updated = forRepo - key
+        saveDeletesMap(
+            if (updated.isEmpty()) map - repo else map + (repo to updated),
+        )
+    }
+
+    override fun knownCategories(repo: String): Map<String, String> = knownCategoriesMap()[repo].orEmpty()
+
+    override fun saveKnownCategories(repo: String, categories: Map<String, String>) {
+        val map = knownCategoriesMap()
+        if (map[repo] == categories) return
+        saveKnownCategoriesMap(map + (repo to categories))
+    }
+
+    override fun categoryDeletes(repo: String): Map<String, SyncItemCategoryDelete> {
+        return categoryDeletesMap()[repo].orEmpty()
+    }
+
+    override fun saveCategoryDeletes(repo: String, deletes: Map<String, SyncItemCategoryDelete>) {
+        val map = categoryDeletesMap()
+        if (map[repo] == deletes) return
+        saveCategoryDeletesMap(map + (repo to deletes))
+    }
+
+    override fun addCategoryDelete(repo: String, delete: SyncItemCategoryDelete) {
+        val map = categoryDeletesMap()
+        val forRepo = map[repo].orEmpty().toMutableMap()
+        val key = SyncHash.text(delete.name).toString()
+        val existing = forRepo[key]
+        if (existing != null && existing.time >= delete.time) return
+        forRepo[key] = delete
+        saveCategoryDeletesMap(map + (repo to forRepo))
+    }
+
+    override fun pruneDeletes(now: Long, ttlMs: Long) {
+        val cutoff = now - ttlMs
+        val map = deletesMap()
+        if (map.values.any { repo -> repo.values.any { it.time < cutoff } }) {
+            saveDeletesMap(map.mapValues { (_, repo) -> repo.filterValues { it.time >= cutoff } })
+        }
+        val categoryMap = categoryDeletesMap()
+        if (categoryMap.values.any { repo -> repo.values.any { it.time < cutoff } }) {
+            saveCategoryDeletesMap(
+                categoryMap.mapValues { (_, repo) -> repo.filterValues { it.time >= cutoff } },
+            )
+        }
+    }
+
+    @Volatile
+    private var cachedKnownEntries: Map<String, Map<String, SyncEntryRef>>? = null
+
+    private fun knownEntriesMap(): Map<String, Map<String, SyncEntryRef>> {
+        cachedKnownEntries?.let { return it }
+        val map = decodeJsonMap<Map<String, SyncEntryRef>>(KEY_KNOWN_ENTRIES)
+        cachedKnownEntries = map
+        return map
+    }
+
+    private fun saveKnownEntriesMap(map: Map<String, Map<String, SyncEntryRef>>) {
+        cachedKnownEntries = map
+        preferenceStore.getString(KEY_KNOWN_ENTRIES, "").set(Json.encodeToString(map))
+    }
+
+    @Volatile
+    private var cachedDeletes: Map<String, Map<String, SyncItemDelete>>? = null
+
+    private fun deletesMap(): Map<String, Map<String, SyncItemDelete>> {
+        cachedDeletes?.let { return it }
+        val map = decodeJsonMap<Map<String, SyncItemDelete>>(KEY_DELETES)
+        cachedDeletes = map
+        return map
+    }
+
+    private fun saveDeletesMap(map: Map<String, Map<String, SyncItemDelete>>) {
+        cachedDeletes = map
+        preferenceStore.getString(KEY_DELETES, "").set(Json.encodeToString(map))
+    }
+
+    @Volatile
+    private var cachedKnownCategories: Map<String, Map<String, String>>? = null
+
+    private fun knownCategoriesMap(): Map<String, Map<String, String>> {
+        cachedKnownCategories?.let { return it }
+        val map = decodeJsonMap<Map<String, String>>(KEY_KNOWN_CATEGORIES)
+        cachedKnownCategories = map
+        return map
+    }
+
+    private fun saveKnownCategoriesMap(map: Map<String, Map<String, String>>) {
+        cachedKnownCategories = map
+        preferenceStore.getString(KEY_KNOWN_CATEGORIES, "").set(Json.encodeToString(map))
+    }
+
+    @Volatile
+    private var cachedCategoryDeletes: Map<String, Map<String, SyncItemCategoryDelete>>? = null
+
+    private fun categoryDeletesMap(): Map<String, Map<String, SyncItemCategoryDelete>> {
+        cachedCategoryDeletes?.let { return it }
+        val map = decodeJsonMap<Map<String, SyncItemCategoryDelete>>(KEY_CATEGORY_DELETES)
+        cachedCategoryDeletes = map
+        return map
+    }
+
+    private fun saveCategoryDeletesMap(map: Map<String, Map<String, SyncItemCategoryDelete>>) {
+        cachedCategoryDeletes = map
+        preferenceStore.getString(KEY_CATEGORY_DELETES, "").set(Json.encodeToString(map))
+    }
+
+    private inline fun <reified T> decodeJsonMap(key: String): Map<String, T> {
+        val json = preferenceStore.getString(key, "").get()
+        if (json.isBlank()) return emptyMap()
+        return try {
+            Json.decodeFromString<Map<String, T>>(json)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
     fun updateLastSynced(publicKey: String, timestamp: Long = System.currentTimeMillis()) {
         val devices = getPairedDevices()
         val index = devices.indexOfFirst { it.publicKey == publicKey }
@@ -165,6 +319,28 @@ class SyncPreferences(private val preferenceStore: PreferenceStore) : FieldTimes
             updated[index] = updated[index].copy(lastSynced = timestamp)
             savePairedDevices(updated)
         }
+    }
+
+    fun refreshPairedDevice(
+        publicKey: String,
+        deviceName: String? = null,
+        deviceType: String? = null,
+        address: String? = null,
+    ) {
+        val devices = getPairedDevices()
+        val index = devices.indexOfFirst { it.publicKey == publicKey }
+        if (index < 0) return
+        val current = devices[index]
+        val type = DeviceType.normalize(deviceType).takeIf { it != DeviceType.UNKNOWN } ?: current.deviceType
+        val updated = current.copy(
+            deviceName = deviceName?.takeIf { it.isNotBlank() } ?: current.deviceName,
+            deviceType = type,
+            address = address?.takeIf { it.isNotBlank() } ?: current.address,
+        )
+        if (updated == current) return
+        val list = devices.toMutableList()
+        list[index] = updated
+        savePairedDevices(list)
     }
 
     fun removePairedDevice(idOrPublicKey: String) {
@@ -182,6 +358,10 @@ class SyncPreferences(private val preferenceStore: PreferenceStore) : FieldTimes
         private const val KEY_SYNC_ENABLED = "sync_enabled"
         private const val KEY_LOCAL_PORT = "sync_local_port"
         private const val KEY_FIELD_TIMES = "sync_field_times"
+        private const val KEY_KNOWN_ENTRIES = "sync_known_entries"
+        private const val KEY_KNOWN_CATEGORIES = "sync_known_categories"
+        private const val KEY_DELETES = "sync_deletes"
+        private const val KEY_CATEGORY_DELETES = "sync_category_deletes"
         private const val MAX_FIELD_TIMES = 4000
     }
 }

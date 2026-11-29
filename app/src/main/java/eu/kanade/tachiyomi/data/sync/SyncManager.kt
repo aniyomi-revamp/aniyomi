@@ -1,15 +1,19 @@
 package eu.kanade.tachiyomi.data.sync
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import tachiyomi.core.common.util.system.logcat
 import logcat.LogPriority
 
@@ -25,6 +29,9 @@ class SyncManager(
     private val _pairedDevices = MutableStateFlow(emptyList<PairedDevice>())
     val pairedDevices: StateFlow<List<PairedDevice>> = _pairedDevices.asStateFlow()
 
+    private val _syncEvents = MutableSharedFlow<SyncResult>(extraBufferCapacity = 8)
+    val syncEvents: SharedFlow<SyncResult> = _syncEvents.asSharedFlow()
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var syncJob: Job? = null
 
@@ -32,24 +39,33 @@ class SyncManager(
         _pairedDevices.value = syncPreferences.getPairedDevices()
     }
 
-    suspend fun syncWithDevice(device: PairedDevice): SyncResult {
-        return withContext(Dispatchers.IO) {
+    fun startSyncWithDevice(device: PairedDevice) {
+        if (syncJob?.isActive == true) return
+        syncJob = scope.launch {
             _syncState.value = SyncState.Syncing(device.deviceName)
-            try {
-                val enabledProviders = providers.filter { it.isEnabled }
-                if (enabledProviders.isEmpty()) {
-                    _syncState.value = SyncState.Idle
-                    return@withContext SyncResult.Error("No sync provider enabled")
-                }
-                val result = enabledProviders.first().syncWith(device)
-                _syncState.value = SyncState.Idle
-                result
+            val result = try {
+                runSync(device)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Sync failed with ${device.deviceName}" }
-                _syncState.value = SyncState.Error(e.message ?: "Unknown error")
                 SyncResult.Error(e.message ?: "Unknown error")
             }
+            _syncState.value = if (result is SyncResult.Error) {
+                SyncState.Error(result.message)
+            } else {
+                SyncState.Idle
+            }
+            _syncEvents.emit(result)
         }
+    }
+
+    private suspend fun runSync(device: PairedDevice): SyncResult = withContext(Dispatchers.IO) {
+        val enabledProviders = providers.filter { it.isEnabled }
+        if (enabledProviders.isEmpty()) {
+            return@withContext SyncResult.Error("No sync provider enabled")
+        }
+        enabledProviders.first().syncWith(device)
     }
 
     fun startSync() {

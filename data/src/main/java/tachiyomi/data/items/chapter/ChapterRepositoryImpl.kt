@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import logcat.LogPriority
 import tachiyomi.core.common.sync.LocalSyncTrigger
 import tachiyomi.core.common.sync.SyncChange
+import tachiyomi.core.common.sync.SyncFieldKeys
 import tachiyomi.core.common.util.lang.toLong
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.data.handlers.manga.MangaDatabaseHandler
@@ -45,31 +46,29 @@ class ChapterRepositoryImpl(
     }
 
     override suspend fun updateChapter(chapterUpdate: ChapterUpdate) {
+        val current = getChapterById(chapterUpdate.id)
         partialUpdate(chapterUpdate)
-        LocalSyncTrigger.notifyChange(
-            SyncChange(
-                repo = syncRepo,
-                id = chapterUpdate.id,
-                seen = chapterUpdate.read != null,
-                bookmark = chapterUpdate.bookmark != null,
-                position = chapterUpdate.lastPageRead != null,
-            ),
-        )
+        notifyChange(chapterUpdate, current)
     }
 
     override suspend fun updateAllChapters(chapterUpdates: List<ChapterUpdate>) {
+        val previous = chapterUpdates.associate { it.id to getChapterById(it.id) }
         partialUpdate(*chapterUpdates.toTypedArray())
-        chapterUpdates.forEach { chapterUpdate ->
-            LocalSyncTrigger.notifyChange(
-                SyncChange(
-                    repo = syncRepo,
-                    id = chapterUpdate.id,
-                    seen = chapterUpdate.read != null,
-                    bookmark = chapterUpdate.bookmark != null,
-                    position = chapterUpdate.lastPageRead != null,
-                ),
-            )
+        chapterUpdates.forEach { chapterUpdate -> notifyChange(chapterUpdate, previous[chapterUpdate.id]) }
+    }
+
+    private fun notifyChange(chapterUpdate: ChapterUpdate, current: Chapter?) {
+        val fields = buildSet {
+            if (chapterUpdate.read != null && chapterUpdate.read != current?.read) add(SyncFieldKeys.SEEN)
+            if (chapterUpdate.bookmark != null && chapterUpdate.bookmark != current?.bookmark) {
+                add(SyncFieldKeys.BOOKMARK)
+            }
+            if (chapterUpdate.lastPageRead != null && chapterUpdate.lastPageRead != current?.lastPageRead) {
+                add(SyncFieldKeys.POSITION)
+            }
         }
+        if (fields.isEmpty()) return
+        LocalSyncTrigger.notifyChange(SyncChange.Items(syncRepo, setOf(chapterUpdate.id), fields))
     }
 
     private suspend fun partialUpdate(vararg chapterUpdates: ChapterUpdate) {
